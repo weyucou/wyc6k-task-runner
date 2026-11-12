@@ -25,7 +25,7 @@ ECS RunTask (TASK_ENVELOPE_JSON env var)
     ↓
 entrypoint.py
     1. Parse   — TaskEnvelope.model_validate_json(TASK_ENVELOPE_JSON) (v1 contract)
-    2. Resolve — CredentialResolver.resolve(envelope) → GITHUB_TOKEN env var; returns the LLM api_key
+    2. Resolve — CredentialResolver.resolve(envelope) → GITHUB_TOKEN env var; returns the LLM api_key (None for bedrock)
     3. Pull    — ContextBundleService.pull(context_s3_prefix) → CustomerContextBundle
     4. Clone   — workspace.clone(envelope, GITHUB_TOKEN) → <WORKSPACE_ROOT>/<mkdtemp>/<name>, then os.chdir into it
     5. Run     — AgentRunner(agent=envelope.agent_config(api_key)).chat(envelope.task_prompt(), ...) in the clone
@@ -162,7 +162,7 @@ contract; it must never move into `marvin/`.
 | `marvin/loop.py` | `run_tool_loop()` — the tool-call loop, shared by every provider client |
 | `marvin/context.py` | `ContextBundleService` — reads customer context from S3 |
 | `marvin/workspace.py` | `clone()` — the per-run clone of the envelope's repository, with credentials and git identity |
-| `marvin/llm/` | LLM clients (Anthropic, Gemini, OpenAI, Ollama) |
+| `marvin/llm/` | LLM clients (Anthropic, Bedrock, Gemini, OpenAI, Ollama) |
 | `marvin/tools/` | Tool base classes, registry, built-in tools, coding tools, `ToolPolicy` (`policy.py`), URL checks (`urls.py`) |
 | `marvin/rate_limiter.py` | Thread-safe sliding-window rate limiter (keyed by agent name) |
 
@@ -253,6 +253,7 @@ What is not enforced (root `exec` with the full environment, paths, DNS rebindin
 
 `BaseLLMClient` ABC with implementations for:
 - Anthropic Claude
+- Claude on Amazon Bedrock (`provider: bedrock`): `BedrockClient` subclasses `AnthropicClient` and swaps only the SDK client for `AsyncAnthropicBedrockMantle`, signed with AWS IAM credentials (no Anthropic API key). Settings `BEDROCK_AWS_REGION`, `BEDROCK_AWS_PROFILE`: [README](README.md#running-with-amazon-bedrock)
 - Google Gemini
 - Ollama (local)
 - OpenAI / vLLM
