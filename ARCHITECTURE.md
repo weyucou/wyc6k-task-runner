@@ -204,7 +204,7 @@ A tool reports failure with `ToolResult.from_error(message, output=partial_outpu
 | Profile | Tools |
 |---------|-------|
 | `MINIMAL` | None: LLM response only |
-| `CODING` | File I/O, shell, web fetch/search, memory, GitHub issues and PRs. Not `browser`, `calculator` or `get_datetime` |
+| `CODING` | File I/O, shell, web fetch/search, sub-agent sessions, image analysis, memory, GitHub issues and PRs, `askcc_run`. Not `browser`, `calculator` or `get_datetime` |
 | `MESSAGING` | None: it matches name prefixes (`send`, `slack`, …) that no registered tool has |
 | `FULL` | All registered tools (the default) |
 
@@ -215,7 +215,7 @@ A tool reports failure with `ToolResult.from_error(message, output=partial_outpu
 ```
 AgentRunner.run()
     allowed = agent.get_allowed_tools(registry.list_tools())   # once per run, ∩ tool_names if given
-    → tool list sent to the model: allowed tools only (none → generate() without tools)
+    → tool list sent to the model: allowed tools only (none → tools=None, same loop)
     → run_tool_loop(before_tool_call=ToolPolicy(allowed))
         each tool call → ToolPolicy: not allowed → "Error: Tool '<name>' is not available …"
                        → caller's hook (AgentRunner(before_tool_call=...)): a string → "Error: <reason>"
@@ -225,9 +225,9 @@ AgentRunner.run()
 
 - `before_tool_call` (`marvin/loop.py`) is the only hook point. A rejected call never reaches the registry; the model receives the reason as the tool result.
 - Runs are unattended, so `require_approval` tools that are allowed run and are logged. `tools_deny` is the gate.
-- `web_fetch` and `browser_fetch` open URLs through `safe_urlopen` (`marvin/tools/urls.py`): http(s) only, and no loopback, link-local (IMDS, ECS task metadata), unspecified or `fd00:ec2::254` address, checked again on each redirect.
+- `web_fetch`, `browser_fetch` and `image` open URLs through `safe_urlopen` (`marvin/tools/urls.py`): http(s) only, and no loopback, link-local (IMDS, ECS task metadata), unspecified or `fd00:ec2::254` address, checked again on each redirect. `browser` runs `check_url` before navigating.
 
-What is not enforced (root `exec` with the full environment, paths, DNS rebinding): [README → Tool enforcement](README.md#tool-enforcement).
+What is not enforced (root `exec` with the full environment, paths, DNS rebinding, browser redirects): [README → Tool enforcement](README.md#tool-enforcement).
 
 ### Key Coding Tools
 
