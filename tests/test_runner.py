@@ -10,7 +10,7 @@ import pytest
 
 from marvin.context import CustomerContextBundle
 from marvin.llm.base import LLMMessage, LLMResponse, MessageRole, StopReason, ToolCall
-from marvin.loop import FailureReason, RunOutcome
+from marvin.loop import CONTINUE_PROMPT, FailureReason, RunOutcome
 from marvin.models import AgentConfig, LLMProvider, ToolProfile
 from marvin.runner import AgentRunner, _build_context_prefix
 from marvin.tools import ToolRegistry
@@ -21,6 +21,7 @@ from tests.fake_llm import (
     FakeRequest,
     RecordingTool,
     fake_error,
+    fake_max_tokens,
     fake_text,
     fake_tool_call,
     fake_tool_calls,
@@ -339,6 +340,40 @@ class TestAgentRunnerToolPolicy:
         assert write_tool.calls == [{"path": "a"}]
         assert history[-1].content == "write ran"
         assert "auto-approved write (unattended run)" in caplog.messages
+
+
+# The two ways a run has no allowed tools: tools disabled, or a profile that allows none.
+WITHOUT_TOOLS = [
+    pytest.param({}, {"enable_tools": False}, id="tools-disabled"),
+    pytest.param({"tool_profile": ToolProfile.MINIMAL}, {}, id="minimal-profile"),
+]
+
+
+class TestAgentRunnerWithoutTools:
+    @pytest.mark.parametrize(("agent_kwargs", "run_kwargs"), WITHOUT_TOOLS)
+    def test_cut_off_reply_is_continued(self, agent_kwargs: dict[str, Any], run_kwargs: dict[str, Any]) -> None:
+        runner = AgentRunner(agent=_make_agent(**agent_kwargs))
+        client = FakeLLMClient([fake_max_tokens("cut off mid-sen"), fake_text("tence.")])
+        runner._client = client
+
+        result = asyncio.run(runner.run([LLMMessage.user("Go.")], **run_kwargs))
+
+        assert (result.outcome, result.reason, result.text) == (RunOutcome.SUCCEEDED, None, "cut off mid-sentence.")
+        assert [request.tools for request in client.requests] == [None, None]
+        assert client.requests[1].messages[-1] == LLMMessage.user(CONTINUE_PROMPT)
+
+    @pytest.mark.parametrize(("agent_kwargs", "run_kwargs"), WITHOUT_TOOLS)
+    def test_tool_call_is_rejected(self, agent_kwargs: dict[str, Any], run_kwargs: dict[str, Any]) -> None:
+        # No tools are sent, so the model should not call one. If it does, ToolPolicy rejects the call.
+        exec_tool = RecordingTool("exec")
+        runner = _runner_with(exec_tool, agent=_make_agent(**agent_kwargs))
+
+        _, history = _run_turns(
+            runner, fake_tool_calls(fake_tool_call("exec", {"command": "id"})), fake_text("OK."), **run_kwargs
+        )
+
+        assert exec_tool.calls == []
+        assert history[-1].content.startswith("Error: Tool 'exec' is not available")
 
 
 def _make_bundle(**kwargs: Any) -> CustomerContextBundle:

@@ -7,7 +7,7 @@ from typing import Any
 from marvin.context import CustomerContextBundle
 from marvin.llm import LLMMessage, StopReason
 from marvin.llm.factory import create_client_from_agent_config
-from marvin.loop import BeforeToolCall, FailureReason, LoopResult, RunOutcome, run_tool_loop
+from marvin.loop import BeforeToolCall, LoopResult, run_tool_loop
 from marvin.models import AgentConfig, ToolProfile
 from marvin.rate_limiter import rate_limiter_registry
 from marvin.tools import ToolRegistry
@@ -176,33 +176,25 @@ class AgentRunner:
                 prompt = f"{prefix}\n\n{prompt}" if prompt else prefix
 
         allowed = self._allowed_tools(tool_names) if enable_tools else []
+        provider = self.agent.provider if self.agent else "openai"
+        profile = self.agent.tool_profile if self.agent else ToolProfile.FULL
+        policy = ToolPolicy(self.registry, allowed, profile=profile, before_tool_call=self.before_tool_call)
         temperature = self.agent.temperature if self.agent else 0.7
         max_tokens = self.agent.max_tokens if self.agent else 4096
 
-        if allowed:
-            provider = self.agent.provider if self.agent else "openai"
-            profile = self.agent.tool_profile if self.agent else ToolProfile.FULL
-            policy = ToolPolicy(self.registry, allowed, profile=profile, before_tool_call=self.before_tool_call)
-            return await run_tool_loop(
-                client,
-                messages,
-                self.get_tools_for_provider(provider, allowed),
-                self.registry,
-                system_prompt=prompt,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                max_iterations=max_tool_iterations,
-                before_tool_call=policy,
-            )
-        response = await client.generate(
+        # A run without allowed tools goes through the loop too, so an error or a cut-off reply is
+        # handled the same way. No tools are sent, and the policy rejects any call.
+        return await run_tool_loop(
+            client,
             messages,
+            self.get_tools_for_provider(provider, allowed) if allowed else None,
+            self.registry,
             system_prompt=prompt,
             temperature=temperature,
             max_tokens=max_tokens,
+            max_iterations=max_tool_iterations,
+            before_tool_call=policy,
         )
-        if response.stop_reason == StopReason.ERROR:
-            return LoopResult(response, "", messages, RunOutcome.FAILED, FailureReason.LLM_ERROR, response.content)
-        return LoopResult(response, response.content, messages, RunOutcome.SUCCEEDED)
 
     async def chat(
         self,
