@@ -100,9 +100,10 @@ aws --endpoint-url http://localhost:4566 sqs create-queue --queue-name tasks
 aws --endpoint-url http://localhost:4566 s3 mb s3://local-context
 echo "# Local customer" | aws --endpoint-url http://localhost:4566 s3 cp - s3://local-context/customers/cust-001/CLAUDE.md
 
-# Enqueue a test envelope (v1 contract). The agent runs in a clone of `repository`, so name one
-# GITHUB_TOKEN can read; the issue only appears in the prompt here
-export REPOSITORY=your-org/your-repo
+# Enqueue a test envelope (v1 contract). The agent runs in a clone of `repository`, on a work branch
+# named after the issue's title, so name a repository GITHUB_TOKEN can read and one of its issues.
+# The tools are off, so nothing is pushed
+export REPOSITORY=your-org/your-repo ISSUE=1
 cat > envelope.json <<EOF
 {
   "schema_version": 1,
@@ -110,8 +111,8 @@ cat > envelope.json <<EOF
   "customer_id": "cust-001",
   "task_source_id": 1,
   "repository": "$REPOSITORY",
-  "issue_url": "https://github.com/$REPOSITORY/issues/1",
-  "action": "review",
+  "issue_url": "https://github.com/$REPOSITORY/issues/$ISSUE",
+  "action": "develop",
   "agent": {"provider": "anthropic", "model_name": "claude-sonnet-5-5", "tool_profile": "minimal"},
   "context_s3_prefix": "s3://local-context/customers/cust-001/projects/demo/",
   "user_message": "Reply with one short sentence.",
@@ -276,7 +277,7 @@ the daily memory file written back to S3. AWS is served in-process by
 LocalStack container or network access is required. The two external
 boundaries are stubbed: the model, behind an OpenAI-compatible endpoint the real
 client talks to, and GitHub, behind a recording `gh` stand-in on `PATH` plus a
-local bare repository for the runtime's clone.
+local bare repository for the runtime's clone and branch steps.
 
 ### Run Linter
 

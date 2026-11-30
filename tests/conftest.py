@@ -9,8 +9,8 @@ import pytest
 _SEED_IDENTITY = ("-c", "user.name=Fake Remote", "-c", "user.email=fake-remote@example.com")
 
 
-def _git(*args: str, cwd: Path | None = None) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+def _git(*args: str, cwd: Path | None = None) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
 class FakeRemote:
@@ -38,6 +38,16 @@ class FakeRemote:
         bare = self.remotes / f"{repository}.git"
         _git("clone", "--bare", str(seed), str(bare))
         return bare
+
+    def add_branch(self, repository: str, branch: str) -> str:
+        """Push `branch` to `repository`, one commit on top of `main`; return that commit's SHA."""
+        seed = self._seeds / repository
+        _git("switch", "--create", branch, "main", cwd=seed)
+        (seed / "WORK.md").write_text(f"Work on {branch}\n", encoding="utf-8")
+        _git("add", "WORK.md", cwd=seed)
+        _git(*_SEED_IDENTITY, "commit", f"--message=Work on {branch}", cwd=seed)
+        _git("push", str(self.remotes / f"{repository}.git"), branch, cwd=seed)
+        return _git("rev-parse", "HEAD", cwd=seed).strip()
 
 
 @pytest.fixture
