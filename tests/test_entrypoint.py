@@ -2,6 +2,7 @@
 """Tests for entrypoint.py — one-shot Fargate runner."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
 PRE_CONTRACT_ENVELOPE_JSON = (Path(__file__).parent / "fixtures" / "envelopes" / "pre_contract_sender.json").read_text(
     encoding="utf-8"
 )
+
+WORK_BRANCH = "feature/42-export-invoices"
 
 LEAK_MARKER = "sk-ant-LEAKMARKER"
 # agent.api_key is rejected at parse. It ends the JSON, where pydantic's truncated input_value would show it.
@@ -90,6 +93,14 @@ def workspace_clone(tmp_path, monkeypatch) -> Iterator[MagicMock]:
         yield mock_clone
 
 
+@pytest.fixture(autouse=True)
+def workspace_branch(workspace_clone) -> Iterator[MagicMock]:
+    """Stand in for the branch step, which leaves the clone on WORK_BRANCH (tests/test_workspace.py covers it)."""
+    workspace = replace(workspace_clone.return_value, branch=WORK_BRANCH, default_branch="main")
+    with patch("entrypoint.checkout_branch", return_value=workspace) as mock_checkout:
+        yield mock_checkout
+
+
 class TestMainExitCodes:
     def test_missing_env_var_returns_2(self, monkeypatch) -> None:
         monkeypatch.delenv("TASK_ENVELOPE_JSON", raising=False)
@@ -154,7 +165,7 @@ class TestMainExitCodes:
         assert {tuple(error["loc"]) for error in failure["errors"]} == {("repository",)}
         workspace_clone.assert_not_called()
 
-    def test_clone_failure_returns_2(self, monkeypatch, capsys, workspace_clone) -> None:
+    def test_clone_failure_returns_2(self, monkeypatch, capsys, workspace_clone, workspace_branch) -> None:
         monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict()))
         workspace_clone.side_effect = WorkspaceError("git clone failed: repository not found")
         with (
@@ -165,9 +176,26 @@ class TestMainExitCodes:
             mock_svc_cls.return_value.pull.return_value = _make_context_bundle()
             assert entrypoint.main() == 2
         mock_runner_cls.assert_not_called()
+        workspace_branch.assert_not_called()
         [failure] = [line for line in _log_lines(capsys) if line["event"] == "Failed to clone repository"]
         assert failure["step"] == "clone"
         assert failure["error"] == "git clone failed: repository not found"
+
+    def test_branch_failure_returns_2(self, monkeypatch, capsys, workspace_branch) -> None:
+        monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict(action="review")))
+        error = "issue #42 has 0 open PRs that close it; a review needs exactly 1"
+        workspace_branch.side_effect = WorkspaceError(error)
+        with (
+            patch("entrypoint.CredentialResolver.resolve", return_value=None),
+            patch("entrypoint.ContextBundleService") as mock_svc_cls,
+            patch("entrypoint.AgentRunner") as mock_runner_cls,
+        ):
+            mock_svc_cls.return_value.pull.return_value = _make_context_bundle()
+            assert entrypoint.main() == 2
+        mock_runner_cls.assert_not_called()
+        [failure] = [line for line in _log_lines(capsys) if line["event"] == "Failed to check out the work branch"]
+        assert failure["step"] == "branch"
+        assert failure["error"] == error
 
     def test_agent_run_failure_returns_1(self, monkeypatch) -> None:
         monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict()))
@@ -267,11 +295,12 @@ class TestMainRunsTheTask:
         assert kwargs["agent"] == TaskEnvelope.model_validate(envelope_dict).agent_config("sk-resolved")
         assert kwargs["session_id"] == "task-001"
 
-    def test_chat_receives_the_task_prompt(self, monkeypatch) -> None:
+    def test_chat_receives_the_task_prompt(self, monkeypatch, tmp_path) -> None:
         envelope_dict = _make_envelope_dict()
         _, mock_runner_cls = self._run(monkeypatch, envelope_dict)
         prompt = mock_runner_cls.return_value.chat.call_args.args[0]
-        assert prompt == TaskEnvelope.model_validate(envelope_dict).task_prompt()
+        envelope = TaskEnvelope.model_validate(envelope_dict)
+        assert prompt == envelope.task_prompt(working_directory=str(tmp_path), work_branch=WORK_BRANCH)
 
     def test_context_read_and_memory_written_at_context_s3_prefix(self, monkeypatch) -> None:
         mock_svc, _ = self._run(monkeypatch, _make_envelope_dict())
