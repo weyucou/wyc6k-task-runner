@@ -1,8 +1,8 @@
 # Copyright (c) 2026 MNKT
-"""Tests for marvin.workspace — the per-run clone of the envelope's repository.
+"""Tests for marvin.workspace — the per-run clone of the envelope's repository, and the branch checked out in it.
 
 No network: `fake_remote` (tests/conftest.py) serves github.com from local bare repositories, and a `gh` stub on
-PATH answers `gh api user`.
+PATH answers `gh api user` and the branch step's issue and PR lookups.
 """
 
 import json
@@ -476,3 +476,46 @@ class TestEntrypointCloneStep:
         [failed] = [line for line in _log_lines(out) if line["event"] == "Failed to clone repository"]
         assert failed["step"] == "clone"
         assert failed["status"] == "failed"
+
+
+class TestEntrypointBranchStep:
+    def test_agent_runs_on_the_branch_with_the_environment_block(self, monkeypatch, capsys, remote) -> None:
+        exit_code, mock_runner_cls, agent_cwd = _run_main(monkeypatch, _envelope_dict())
+        assert exit_code == 0
+        [path] = agent_cwd
+        prompt = mock_runner_cls.return_value.chat.call_args.args[0]
+        assert prompt.startswith(
+            f"Working directory: {path}\n"
+            f"Repository: {REPOSITORY}\n"
+            f"Issue: https://github.com/{REPOSITORY}/issues/42\n"
+            f"Work branch: {WORK_BRANCH}\n"
+            "Action: develop\n\n"
+        )
+        assert _git_out(path, "branch", "--show-current") == WORK_BRANCH
+        out, err = capsys.readouterr()
+        [branched] = [line for line in _log_lines(out) if line.get("step") == "branch" and line["status"] == "ok"]
+        assert branched["branch"] == WORK_BRANCH
+        assert TOKEN not in out + err + prompt
+
+    @pytest.mark.parametrize(
+        ("action", "open_prs", "gh_stub_fail", "error"),
+        [
+            ("review", [], "", "issue #42 has 0 open PRs that close it; a review needs exactly 1"),
+            ("review", [7, 8], "", "issue #42 has 2 open PRs that close it (#7, #8); a review needs exactly 1"),
+            ("develop", [], "issue view", " --json title failed: HTTP 401: Bad credentials: [REDACTED]"),
+        ],
+        ids=["review-no-pr", "review-two-prs", "gh-issue-view-fails"],
+    )
+    def test_branch_failure_returns_2_without_the_token(
+        self, monkeypatch, capsys, remote, gh, action, open_prs, gh_stub_fail, error
+    ) -> None:
+        monkeypatch.setenv("GH_STUB_FAIL", gh_stub_fail)
+        gh.set(linked=[_closing_pr(n) for n in open_prs], prs=dict.fromkeys(open_prs, ("OPEN", PR_HEAD)))
+        exit_code, mock_runner_cls, _ = _run_main(monkeypatch, _envelope_dict(action=action))
+        assert exit_code == 2
+        mock_runner_cls.assert_not_called()
+        out, err = capsys.readouterr()
+        assert TOKEN not in out + err
+        [failed] = [line for line in _log_lines(out) if line["event"] == "Failed to check out the work branch"]
+        assert (failed["step"], failed["status"]) == ("branch", "failed")
+        assert failed["error"].endswith(error)
