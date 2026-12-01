@@ -52,6 +52,10 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      - name: Install ripgrep
+        # The grep and glob tool tests run the real rg; ubuntu-latest does not guarantee it.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+
       - name: Tests
         # moto mocks AWS in-process, so no LocalStack or Postgres service container is needed.
         run: uv run poe test
