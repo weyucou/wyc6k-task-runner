@@ -116,7 +116,9 @@ def _clone_step(envelope: TaskEnvelope, log: Any) -> Workspace | None:
     return workspace
 
 
-def _write_memory_step(context_service: ContextBundleService, envelope: TaskEnvelope, result: LoopResult, log: Any) -> None:
+def _write_memory_step(
+    context_service: ContextBundleService, envelope: TaskEnvelope, result: LoopResult, log: Any
+) -> None:
     log.info("Writing memory entry", step="write-memory", status="start")
     try:
         today = dt.datetime.now(tz=dt.UTC).date()
