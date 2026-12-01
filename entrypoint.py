@@ -116,6 +116,21 @@ def _clone_step(envelope: TaskEnvelope, log: Any) -> Workspace | None:
     return workspace
 
 
+def _write_memory_step(context_service: ContextBundleService, envelope: TaskEnvelope, result: LoopResult, log: Any) -> None:
+    log.info("Writing memory entry", step="write-memory", status="start")
+    try:
+        today = dt.datetime.now(tz=dt.UTC).date()
+        memory_entry = MemoryEntry(
+            date=today,
+            filename=f"{today.isoformat()}.md",
+            content=_memory_content(envelope.task_id, result),
+        )
+        context_service.push_memory(envelope.context_s3_prefix, memory_entry)
+        log.info("Memory entry written", step="write-memory", status="ok")
+    except Exception as exc:
+        log.warning("Failed to write memory entry", step="write-memory", status="failed", error=str(exc))
+
+
 def main() -> int:
     configure_logging()
     log: Any = structlog.get_logger(__name__)
@@ -202,18 +217,7 @@ def main() -> int:
         )
 
     # Step 6: Write memory summary, for a failed run too
-    log.info("Writing memory entry", step="write-memory", status="start")
-    try:
-        today = dt.datetime.now(tz=dt.UTC).date()
-        memory_entry = MemoryEntry(
-            date=today,
-            filename=f"{today.isoformat()}.md",
-            content=_memory_content(envelope.task_id, result),
-        )
-        context_service.push_memory(envelope.context_s3_prefix, memory_entry)
-        log.info("Memory entry written", step="write-memory", status="ok")
-    except Exception as exc:
-        log.warning("Failed to write memory entry", step="write-memory", status="failed", error=str(exc))
+    _write_memory_step(context_service, envelope, result, log)
 
     exit_code = 0 if result.succeeded else 1
     log_exit = log.info if result.succeeded else log.error
