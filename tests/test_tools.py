@@ -37,10 +37,13 @@ from marvin.tools.coding import (
     ExecTool,
     GitHubIssueTool,
     GitHubPRTool,
+    GlobTool,
+    GrepTool,
     ImageTool,
     ProcessTool,
     ReadTool,
     WriteTool,
+    register_coding_tools,
 )
 from marvin.tools.registry import ToolRegistry
 
@@ -390,6 +393,12 @@ class TestToolRegistry:
         assert len(tools) == 1
         assert tools[0]["type"] == "function"
         assert tools[0]["function"]["name"] == "calculator"
+
+    @pytest.mark.parametrize("name", ["grep", "glob"])
+    def test_register_coding_tools_adds_the_read_only_search_tools(self, name) -> None:
+        registry = ToolRegistry()
+        register_coding_tools(registry)
+        assert registry.get(name).require_approval is False
 
 
 # ---- GitHubIssueTool ----
@@ -894,6 +903,208 @@ class TestProcessTool:
         coding.stop_background_processes()
         assert _BACKGROUND_PROCESSES == {}
         assert not any(_alive(pid) for pid in pids)
+
+
+# ---- GrepTool / GlobTool ----
+
+NEEDLE_LINES = [
+    ".github/ci.yml:1: needle in a hidden file",
+    "app.py:2:     return 'needle'",
+    "src/pkg/mod.py:1: x = 'needle'",
+]
+SEARCH_TOOLS = {"grep": GrepTool, "glob": GlobTool}
+
+
+def _truncated(lines: list[str], limit: int) -> str:
+    return "\n".join(lines) + f"\n\n[Results truncated at {limit}. Narrow the pattern or path, or raise limit.]"
+
+
+@pytest.fixture
+def search_tree(tmp_path, monkeypatch) -> Path:
+    """A tree to search, made the cwd, as entrypoint.py makes the clone the cwd."""
+    files = {
+        ".git/config": "needle in git metadata\n",
+        ".github/ci.yml": "needle in a hidden file\n",
+        ".gitignore": "ignored.py\nbuild/\n",
+        "app.py": "def main():\n    return 'needle'\n",
+        "build/out.py": "needle in a gitignored directory\n",
+        "ignored.py": "needle in a gitignored file\n",
+        "notes:v2.txt": "Needle with a capital N\n",
+        "src/pkg/mod.py": "x = 'needle'\n",
+    }
+    for name, content in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def hanging_rg(tmp_path, monkeypatch) -> Path:
+    """Put an `rg` that records its pid and then sleeps first on PATH; return the pid file."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pid_file = tmp_path / "pid"
+    rg = bin_dir / "rg"
+    rg.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nexec sleep 30\n", encoding="utf-8")
+    rg.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return pid_file
+
+
+class TestGrepTool:
+    def test_output_is_path_line_text(self, search_tree) -> None:
+        result = asyncio.run(GrepTool().execute(pattern="return|capital"))
+        assert result.error is None
+        assert result.output == "app.py:2:     return 'needle'\nnotes:v2.txt:1: Needle with a capital N"
+        assert result.data == {"count": 2, "truncated": False}
+
+    def test_searches_hidden_files_but_not_gitignored_ones_or_git(self, search_tree) -> None:
+        result = asyncio.run(GrepTool().execute(pattern="needle in"))
+        assert result.output == ".github/ci.yml:1: needle in a hidden file"
+
+    @pytest.mark.parametrize(
+        ("include", "lines"),
+        [
+            ("*.py", NEEDLE_LINES[1:]),
+            ("src/**", NEEDLE_LINES[2:]),
+            ("*.{yml,txt}", NEEDLE_LINES[:1]),
+            ("**", NEEDLE_LINES),  # matches gitignored paths too, which stay unsearched
+        ],
+    )
+    def test_include_filters_by_glob(self, search_tree, include, lines) -> None:
+        result = asyncio.run(GrepTool().execute(pattern="needle", include=include))
+        assert result.output.splitlines() == lines
+
+    @pytest.mark.parametrize(
+        ("literal", "lines"), [(True, ["dots.txt:1: a.b"]), (False, ["dots.txt:1: a.b", "dots.txt:2: axb"])]
+    )
+    def test_literal(self, search_tree, literal, lines) -> None:
+        (search_tree / "dots.txt").write_text("a.b\naxb\n", encoding="utf-8")
+        result = asyncio.run(GrepTool().execute(pattern="a.b", path="dots.txt", literal=literal))
+        assert result.output.splitlines() == lines
+
+    @pytest.mark.parametrize(
+        ("ignore_case", "output"), [(True, "notes:v2.txt:1: Needle with a capital N"), (False, "No matches found.")]
+    )
+    def test_ignore_case(self, search_tree, ignore_case, output) -> None:
+        result = asyncio.run(GrepTool().execute(pattern="NEEDLE WITH", ignore_case=ignore_case))
+        assert result.output == output
+
+    def test_no_matches(self, search_tree) -> None:
+        result = asyncio.run(GrepTool().execute(pattern="absent"))
+        assert result.error is None
+        assert result.output == "No matches found."
+        assert result.data == {"count": 0, "truncated": False}
+
+    @pytest.mark.parametrize(("limit", "shown"), [(2, 2), (2.0, 2), (0, 1)], ids=["int", "float", "zero"])
+    def test_truncates_at_limit(self, search_tree, limit, shown) -> None:
+        result = asyncio.run(GrepTool().execute(pattern="needle", limit=limit))
+        assert result.output == _truncated(NEEDLE_LINES[:shown], shown)
+        assert result.data == {"count": shown, "truncated": True}
+
+    @pytest.mark.parametrize("length", [600, 100_000])  # the longer one overruns a 64 KiB line buffer
+    def test_cuts_long_lines(self, search_tree, length) -> None:
+        (search_tree / "long.txt").write_text("needle".ljust(length, "x") + "\n", encoding="utf-8")
+        result = asyncio.run(GrepTool().execute(pattern="needle", path="long.txt"))
+        assert result.output == "long.txt:1: " + "needle".ljust(500, "x") + "…"
+
+    @pytest.mark.parametrize(
+        ("pattern", "path", "message"),
+        [("needle(", "", "regex parse error"), ("needle", "missing", "No such file or directory")],
+        ids=["invalid-regex", "missing-path"],
+    )
+    def test_rg_error_without_matches(self, search_tree, pattern, path, message) -> None:
+        result = asyncio.run(GrepTool().execute(pattern=pattern, path=path))
+        assert result.error.startswith("rg exited with code 2: ")
+        assert message in result.error
+
+    def test_binary_file_notice_is_kept(self, search_tree) -> None:
+        (search_tree / "blob.bin").write_bytes(b"needle\x00\x01")
+        result = asyncio.run(GrepTool().execute(pattern="needle", path="blob.bin"))
+        assert result.output == 'blob.bin: binary file matches (found "\\0" byte around offset 6)'
+
+    def test_pattern_starting_with_a_dash_is_searched(self, search_tree) -> None:
+        (search_tree / "flags.txt").write_text("--verbose\n", encoding="utf-8")
+        result = asyncio.run(GrepTool().execute(pattern="--verbose"))
+        assert result.output == "flags.txt:1: --verbose"
+
+    @pytest.mark.parametrize(
+        ("path", "output"),
+        [("src", "src/pkg/mod.py:1: x = 'needle'"), ("~/src", "{home}/src/pkg/mod.py:1: x = 'needle'")],
+    )
+    def test_path_limits_the_search(self, search_tree, monkeypatch, path, output) -> None:
+        monkeypatch.setenv("HOME", str(search_tree))
+        result = asyncio.run(GrepTool().execute(pattern="needle", path=path))
+        assert result.output == output.format(home=search_tree)
+
+
+class TestGlobTool:
+    @pytest.mark.parametrize(
+        ("pattern", "files"),
+        [
+            ("**/*.py", ["app.py", "src/pkg/mod.py"]),
+            ("*.py", ["app.py", "src/pkg/mod.py"]),  # without a "/", it matches file names at any depth
+            ("src/**", ["src/pkg/mod.py"]),
+            ("**/*.{yml,txt}", [".github/ci.yml", "notes:v2.txt"]),
+        ],
+    )
+    def test_matches_the_pattern(self, search_tree, pattern, files) -> None:
+        result = asyncio.run(GlobTool().execute(pattern=pattern))
+        assert result.error is None
+        assert result.output.splitlines() == files
+
+    def test_skips_gitignored_files_and_git(self, search_tree) -> None:
+        result = asyncio.run(GlobTool().execute(pattern="**"))
+        assert result.output.splitlines() == [
+            ".github/ci.yml",
+            ".gitignore",
+            "app.py",
+            "notes:v2.txt",
+            "src/pkg/mod.py",
+        ]
+        assert result.data == {"count": 5, "truncated": False}
+
+    def test_no_results(self, search_tree) -> None:
+        result = asyncio.run(GlobTool().execute(pattern="*.rs"))
+        assert result.error is None
+        assert result.output == "No files found."
+        assert result.data == {"count": 0, "truncated": False}
+
+    def test_truncates_at_limit(self, search_tree) -> None:
+        result = asyncio.run(GlobTool().execute(pattern="**", limit=2))
+        assert result.output == _truncated([".github/ci.yml", ".gitignore"], 2)
+        assert result.data == {"count": 2, "truncated": True}
+
+    @pytest.mark.parametrize(("path", "output"), [("src", "src/pkg/mod.py"), ("~/src", "{home}/src/pkg/mod.py")])
+    def test_pattern_is_relative_to_path(self, search_tree, monkeypatch, path, output) -> None:
+        monkeypatch.setenv("HOME", str(search_tree))
+        result = asyncio.run(GlobTool().execute(pattern="pkg/*.py", path=path))
+        assert result.output == output.format(home=search_tree)
+
+
+@pytest.mark.parametrize("name", SEARCH_TOOLS)
+class TestRipgrepProcess:
+    def test_missing_rg_is_a_clear_error(self, tmp_path, monkeypatch, name) -> None:
+        monkeypatch.setenv("PATH", str(tmp_path))  # an empty directory
+        result = asyncio.run(SEARCH_TOOLS[name]().execute(pattern="needle"))
+        assert result.error == (
+            "ripgrep (rg) not found on PATH. It ships in the agent-worker image; locally: apt install ripgrep"
+        )
+
+    def test_timeout_stops_rg(self, hanging_rg, monkeypatch, name) -> None:
+        monkeypatch.setattr(coding, "_SEARCH_TIMEOUT_SECONDS", 0.5)
+        start = time.monotonic()
+        result = asyncio.run(SEARCH_TOOLS[name]().execute(pattern="needle"))
+        assert time.monotonic() - start < 2
+        assert "timed out after 0.5s" in result.error
+        assert not _alive(_read_pid(hanging_rg))
+
+    def test_cancel_stops_rg(self, hanging_rg, name) -> None:
+        with pytest.raises(TimeoutError):  # wait_for cancels the tool call
+            asyncio.run(asyncio.wait_for(SEARCH_TOOLS[name]().execute(pattern="needle"), 0.5))
+        assert not _alive(_read_pid(hanging_rg))
 
 
 # ---- BrowserAutomationTool ----

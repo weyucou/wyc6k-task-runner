@@ -82,6 +82,8 @@ class AgentConfig(BaseModel):
                 "write",
                 "edit",
                 "apply_patch",
+                "grep",
+                "glob",
                 "exec",
                 "process",
                 "web_fetch",
