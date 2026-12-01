@@ -3,6 +3,8 @@
 
 import asyncio
 import base64
+import fnmatch
+import itertools
 import logging
 import os
 import re
@@ -21,7 +23,7 @@ from marvin.tools.base import BaseTool, ToolParameter, ToolResult, ToolStatus
 from marvin.tools.urls import check_url, safe_urlopen
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -369,19 +371,39 @@ class ExecTool(BaseTool):
 _SEARCH_DEFAULT_LIMIT = 100
 _SEARCH_TIMEOUT_SECONDS = 30
 _GREP_MAX_LINE_CHARS = 500
+_GLOB_MAX_ALTERNATIVES = 100  # {a,b} groups multiply: {a,b}{c,d} is 4 globs
 # Both search tools: no ripgreprc, hidden files searched, .git skipped, .gitignore applied outside a git repo too,
 # output sorted by path (which makes rg single-threaded).
 _RG_COMMON_ARGS = ("--no-config", "--hidden", "--glob=!.git", "--no-require-git", "--sort=path", "--color=never")
 _RG_NOT_FOUND = "ripgrep (rg) not found on PATH. It ships in the agent-worker image; locally: apt install ripgrep"
 
 
-def _expand_braces(pattern: str) -> list[str]:
-    """Expand `{a,b}` alternatives, innermost first: `*.{py,md}` -> `*.py`, `*.md`."""
+def _expand_braces(pattern: str) -> Iterator[str]:
+    """Yield `pattern` with its `{a,b}` alternatives expanded, innermost first: `*.{py,md}` -> `*.py`, `*.md`."""
     match = re.search(r"\{([^{}]*)\}", pattern)
     if match is None:
-        return [pattern]
+        yield pattern
+        return
     head, tail = pattern[: match.start()], pattern[match.end() :]
-    return [expanded for option in match[1].split(",") for expanded in _expand_braces(head + option + tail)]
+    for option in match[1].split(","):
+        yield from _expand_braces(head + option + tail)
+
+
+def _segments_match(parts: tuple[str, ...], globs: list[str]) -> bool:
+    """Match path segments against glob segments: `**` spans any number of segments, the others are fnmatch globs.
+
+    fnmatch compiles a run of `*` without backtracking. pathlib's full_match backtracks, so a glob such as
+    `*a*a*a*a*a*b` hangs on a long file name.
+    """
+    reached = {0}  # how many path segments the glob segments so far can consume
+    for glob in globs:
+        if not reached:
+            return False
+        if glob == "**":
+            reached = set(range(min(reached), len(parts) + 1))
+        else:
+            reached = {i + 1 for i in reached if i < len(parts) and fnmatch.fnmatchcase(parts[i], glob)}
+    return len(parts) in reached
 
 
 def _glob_filter(pattern: str, root: str) -> Callable[[str], bool]:
@@ -389,12 +411,16 @@ def _glob_filter(pattern: str, root: str) -> Callable[[str], bool]:
 
     `**` spans directories, `{a,b}` alternates, and a pattern without `/` matches file names at any depth.
     The search tools filter rg's output with this, not with `rg --glob`: a glob overrides rg's .gitignore rules.
+    Raises ValueError when the `{a,b}` groups expand to more than _GLOB_MAX_ALTERNATIVES globs.
     """
-    patterns = [p if "/" in p else f"**/{p}" for p in _expand_braces(pattern)]
+    alternatives = list(itertools.islice(_expand_braces(pattern), _GLOB_MAX_ALTERNATIVES + 1))
+    if len(alternatives) > _GLOB_MAX_ALTERNATIVES:
+        raise ValueError(f"The glob expands to more than {_GLOB_MAX_ALTERNATIVES} {{a,b}} alternatives.")
+    globs = [(p if "/" in p else f"**/{p}").split("/") for p in alternatives]
 
     def matches(path: str) -> bool:
-        relative = PurePosixPath(os.path.relpath(path, root))
-        return any(relative.full_match(p) for p in patterns)
+        parts = PurePosixPath(os.path.relpath(path, root)).parts
+        return any(_segments_match(parts, glob) for glob in globs)
 
     return matches
 
@@ -527,7 +553,10 @@ class GrepTool(BaseTool):
     ) -> ToolResult:
         """Search file contents; one `path:line: text` result per matching line."""
         root = str(Path(path).expanduser()) if path else "."
-        included = _glob_filter(include, root) if include else None
+        try:
+            included = _glob_filter(include, root) if include else None
+        except ValueError as exc:
+            return ToolResult.from_error(str(exc))
 
         def take(line: str) -> str | None:
             file, separator, match = line.partition("\0")  # --null ends the path with NUL, so it may contain ":"
@@ -599,7 +628,10 @@ class GlobTool(BaseTool):
     async def execute(self, pattern: str, path: str = "", limit: int = _SEARCH_DEFAULT_LIMIT) -> ToolResult:
         """List the files under `path` that match `pattern`."""
         root = str(Path(path).expanduser()) if path else "."
-        matches = _glob_filter(pattern, root)
+        try:
+            matches = _glob_filter(pattern, root)
+        except ValueError as exc:
+            return ToolResult.from_error(str(exc))
         args = ["--files", "--", root] if path else ["--files"]
         return await _run_ripgrep(
             args, lambda file: file if matches(file) else None, max(1, int(limit)), "No files found."

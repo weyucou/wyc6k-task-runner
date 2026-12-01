@@ -977,6 +977,10 @@ class TestGrepTool:
         result = asyncio.run(GrepTool().execute(pattern="needle", include=include))
         assert result.output.splitlines() == lines
 
+    def test_include_with_too_many_brace_alternatives_is_an_error(self, search_tree) -> None:
+        result = asyncio.run(GrepTool().execute(pattern="needle", include="{a,b}" * 7))
+        assert result.error == "The glob expands to more than 100 {a,b} alternatives."
+
     @pytest.mark.parametrize(
         ("literal", "lines"), [(True, ["dots.txt:1: a.b"]), (False, ["dots.txt:1: a.b", "dots.txt:2: axb"])]
     )
@@ -1065,6 +1069,17 @@ class TestGlobTool:
             "src/pkg/mod.py",
         ]
         assert result.data == {"count": 5, "truncated": False}
+
+    def test_star_heavy_glob_does_not_backtrack(self, search_tree) -> None:
+        (search_tree / ("a" * 90)).write_text("", encoding="utf-8")
+        start = time.monotonic()
+        result = asyncio.run(GlobTool().execute(pattern="*a" * 6 + "*b"))
+        assert time.monotonic() - start < 1  # a backtracking matcher takes seconds here, and hours on longer names
+        assert result.output == "No files found."
+
+    def test_too_many_brace_alternatives_is_an_error(self, search_tree) -> None:
+        result = asyncio.run(GlobTool().execute(pattern="{a,b}" * 7))
+        assert result.error == "The glob expands to more than 100 {a,b} alternatives."
 
     def test_no_results(self, search_tree) -> None:
         result = asyncio.run(GlobTool().execute(pattern="*.rs"))
