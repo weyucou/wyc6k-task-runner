@@ -371,6 +371,15 @@ class TestRunToolLoop:
         assert client.requests[1].messages == [QUESTION, CONTINUE]
 
     @pytest.mark.asyncio
+    async def test_empty_truncated_turns_still_end_with_output_limit(self, registry: ToolRegistry) -> None:
+        client = FakeLLMClient([fake_max_tokens("") for _ in range(MAX_CONTINUATIONS + 1)])
+
+        result = await run_tool_loop(client, [QUESTION], registry.to_anthropic_tools(), registry)
+
+        assert (result.outcome, result.reason, result.text) == (RunOutcome.FAILED, FailureReason.OUTPUT_LIMIT, "")
+        assert client.requests[-1].messages == [QUESTION] + [CONTINUE] * MAX_CONTINUATIONS
+
+    @pytest.mark.asyncio
     async def test_too_many_truncations_in_a_row_fail_with_output_limit(self, registry: ToolRegistry) -> None:
         # A truncated tool-call turn counts like a truncated text turn.
         truncated_call = fake_max_tokens("", fake_tool_call("calculator", {"raw": '{"expression": "2 +'}))
