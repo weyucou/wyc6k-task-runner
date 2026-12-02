@@ -135,10 +135,12 @@ class GeminiClient(BaseLLMClient):
         content_parts = []
         tool_calls = []
         tool_call_counter = 0
+        finish_reason = None
 
         # Extract parts from response
         if hasattr(response, "candidates") and response.candidates:
             candidate = response.candidates[0]
+            finish_reason = getattr(candidate, "finish_reason", None)
             if hasattr(candidate, "content") and candidate.content:
                 for part in candidate.content.parts:
                     if hasattr(part, "text") and part.text:
@@ -154,14 +156,12 @@ class GeminiClient(BaseLLMClient):
                         )
                         tool_call_counter += 1
 
-        # Determine stop reason
+        # Determine stop reason. The output limit comes first: a cut-off reply's tool calls may be incomplete.
         stop_reason = StopReason.END_TURN
-        if tool_calls:
+        if finish_reason and "MAX" in str(finish_reason):
+            stop_reason = StopReason.MAX_TOKENS
+        elif tool_calls:
             stop_reason = StopReason.TOOL_USE
-        elif hasattr(response, "candidates") and response.candidates:
-            finish_reason = getattr(response.candidates[0], "finish_reason", None)
-            if finish_reason and "MAX" in str(finish_reason):
-                stop_reason = StopReason.MAX_TOKENS
 
         # Token usage
         input_tokens = 0

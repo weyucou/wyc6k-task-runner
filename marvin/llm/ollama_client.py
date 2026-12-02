@@ -158,12 +158,12 @@ class OllamaClient(BaseLLMClient):
                     )
                 )
 
-        # Determine stop reason
+        # Determine stop reason. The output limit comes first: a cut-off reply's tool calls may be incomplete.
         stop_reason = StopReason.END_TURN
-        if tool_calls:
-            stop_reason = StopReason.TOOL_USE
-        elif response.get("done_reason") == "length":
+        if response.get("done_reason") == "length":
             stop_reason = StopReason.MAX_TOKENS
+        elif tool_calls:
+            stop_reason = StopReason.TOOL_USE
 
         # Token counts
         input_tokens = response.get("prompt_eval_count", 0)
