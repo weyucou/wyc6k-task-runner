@@ -10,13 +10,15 @@ import pytest
 from anthropic import AsyncAnthropic
 from google import genai
 from google.genai import types as genai_types
+from ollama import AsyncClient as AsyncOllama
 from openai import AsyncOpenAI
 
 from marvin.llm.anthropic_client import AnthropicClient
-from marvin.llm.base import LLMMessage, StopReason, ToolCall
+from marvin.llm.base import LLMMessage, StopReason, ToolCall, ToolChoice
 from marvin.llm.gemini_client import GeminiClient
+from marvin.llm.ollama_client import OllamaClient
 from marvin.llm.openai_client import OpenAIClient
-from marvin.loop import run_tool_loop
+from marvin.loop import STEP_LIMIT_PROMPT, run_tool_loop
 from marvin.tools import ToolRegistry
 from marvin.tools.builtin import CalculatorTool
 
@@ -90,7 +92,7 @@ class TestAnthropicClient:
 
     @pytest.mark.asyncio
     async def test_tool_loop_omits_sampling_params(self) -> None:
-        # One tool round, then the max-iterations final call: covers both generate() call sites.
+        # One tool round, then the step-limit hand-off: covers both generate() call sites.
         client, create = _anthropic_client(ANTHROPIC_TOOL_REPLY, ANTHROPIC_TEXT_REPLY)
         registry = ToolRegistry()
         registry.register(CalculatorTool())
@@ -108,6 +110,41 @@ class TestAnthropicClient:
         assert create.await_count == 2
         for call in create.call_args_list:
             assert not SAMPLING_PARAMS & call.kwargs.keys()
+
+    @pytest.mark.asyncio
+    async def test_step_limit_hand_off_request(self) -> None:
+        client, create = _anthropic_client(ANTHROPIC_TOOL_REPLY, ANTHROPIC_TEXT_REPLY)
+        registry = ToolRegistry()
+        registry.register(CalculatorTool())
+        tools = registry.to_anthropic_tools()
+
+        await run_tool_loop(client, MESSAGES, tools, registry, max_iterations=1)
+
+        first, hand_off = (call.kwargs for call in create.call_args_list)
+        assert "tool_choice" not in first
+        # The history holds a tool_use block, so the tools stay; tool_choice none forbids another call.
+        assert (hand_off["tools"], hand_off["tool_choice"]) == (tools, {"type": "none"})
+        *_, tool_use, tool_result, prompt = hand_off["messages"]
+        assert [block["type"] for block in tool_use["content"]] == ["tool_use"]
+        assert [block["type"] for block in tool_result["content"]] == ["tool_result"]
+        assert prompt == {"role": "user", "content": STEP_LIMIT_PROMPT}
+        _assert_sdk_accepts(AsyncAnthropic(api_key="x").messages.create, hand_off)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tools", "tool_choice"),
+        [
+            pytest.param([CalculatorTool().to_anthropic_format()], ToolChoice.AUTO, id="auto"),
+            pytest.param(None, ToolChoice.NONE, id="none-without-tools"),
+        ],
+    )
+    async def test_tool_choice_left_to_the_api_default(self, tools, tool_choice) -> None:
+        # The API defaults to auto with tools and to none without them.
+        client, create = _anthropic_client(ANTHROPIC_TEXT_REPLY)
+
+        await client.generate(MESSAGES, tools=tools, tool_choice=tool_choice)
+
+        assert "tool_choice" not in create.call_args.kwargs
 
     @pytest.mark.asyncio
     async def test_failed_tool_result_sets_is_error(self) -> None:
@@ -157,8 +194,21 @@ class TestGeminiClient:
         assert "tools" not in kwargs
         assert kwargs["config"]["tools"][0]["function_declarations"][0]["name"] == "calculator"
         assert kwargs["config"]["temperature"] == 0.3
+        assert "tool_config" not in kwargs["config"]  # function calling mode defaults to auto
         _assert_sdk_accepts(genai.Client(api_key="x").aio.models.generate_content, kwargs)
         genai_types.GenerateContentConfig.model_validate(kwargs["config"])
+
+    @pytest.mark.asyncio
+    async def test_tool_choice_none_disables_function_calling(self) -> None:
+        client, generate_content = _gemini_client()
+        tools = [CalculatorTool().to_gemini_format()]
+
+        await client.generate(_tool_results_turn(), tools=tools, tool_choice=ToolChoice.NONE)
+
+        config = generate_content.call_args.kwargs["config"]
+        assert config["tools"][0]["function_declarations"][0]["name"] == "calculator"
+        assert config["tool_config"] == {"function_calling_config": {"mode": "NONE"}}
+        genai_types.GenerateContentConfig.model_validate(config)
 
     @pytest.mark.asyncio
     async def test_failed_tool_result_is_sent_as_an_error(self) -> None:
@@ -208,3 +258,43 @@ class TestOpenAIClient:
         assert kwargs["temperature"] == 0.3
         assert kwargs["tool_choice"] == "auto"
         _assert_sdk_accepts(AsyncOpenAI(api_key="x").chat.completions.create, kwargs)
+
+    @pytest.mark.asyncio
+    async def test_tool_choice_none_keeps_the_tools(self) -> None:
+        client, create = _openai_client()
+        tools = [CalculatorTool().to_openai_format()]
+
+        await client.generate(_tool_results_turn(), tools=tools, tool_choice=ToolChoice.NONE)
+
+        kwargs = create.call_args.kwargs
+        assert (kwargs["tools"], kwargs["tool_choice"]) == (tools, "none")
+        _assert_sdk_accepts(AsyncOpenAI(api_key="x").chat.completions.create, kwargs)
+
+
+def _ollama_client() -> tuple[OllamaClient, AsyncMock]:
+    chat = AsyncMock(
+        return_value={"model": "llama3.2", "message": {"role": "assistant", "content": "4"}, "done_reason": "stop"}
+    )
+    client = OllamaClient(model="llama3.2")
+    client._client = MagicMock()
+    client._client.chat = chat
+    return client, chat
+
+
+class TestOllamaClient:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool_choice", "sends_tools"),
+        [pytest.param(ToolChoice.AUTO, True, id="auto"), pytest.param(ToolChoice.NONE, False, id="none")],
+    )
+    async def test_tools_sent_unless_tool_choice_is_none(self, tool_choice, sends_tools) -> None:
+        # Ollama has no tool choice, so a request that forbids tool calls goes without the tools.
+        client, chat = _ollama_client()
+        tools = [CalculatorTool().to_openai_format()]
+
+        response = await client.generate(_tool_results_turn(), tools=tools, tool_choice=tool_choice)
+
+        assert response.content == "4"
+        kwargs = chat.call_args.kwargs
+        assert kwargs.get("tools") == (tools if sends_tools else None)
+        _assert_sdk_accepts(AsyncOllama().chat, kwargs)

@@ -19,18 +19,18 @@ wyc6k-task-runner is the agent execution layer of the WYC6k multi-tenant agent h
 | `marvin/launchers/consumer.py` | Launcher SQS loop: validate, launch, delete the message only on success; visibility heartbeat |
 | `Dockerfile.launcher` | Launcher image for the `local-runner` compose profile (CI builds only `Dockerfile`) |
 | `marvin/runner.py` | `AgentRunner` — builds the LLM client, registers tools, sends only the agent's allowed tools, runs the tool-call loop (`run_tool_loop`) with `ToolPolicy` |
-| `marvin/loop.py` | `run_tool_loop()` — the one tool-call loop; calls the provider client's single-call `generate()` each turn; a `before_tool_call` hook can reject a call; returns a `LoopResult` (`RunOutcome`, `FailureReason`) |
+| `marvin/loop.py` | `run_tool_loop()` — the one tool-call loop; calls the provider client's single-call `generate()` each turn; a `before_tool_call` hook can reject a call; returns a `LoopResult` (`RunOutcome`, `FailureReason`). At the step limit (`max_tool_iterations`), one hand-off call (`STEP_LIMIT_PROMPT`, same tools, `ToolChoice.NONE`) ends the run as `step_limit` |
 | `marvin/context.py` | `ContextBundleService` — `pull()` reads customer context from S3; `push_memory()` writes daily memory entries |
 | `marvin/workspace.py` | `clone()` — clones the envelope's `repository` into a new run dir under `WORKSPACE_ROOT`, with the `gh auth git-credential` helper and the token user's git identity in `.git/config`; `entrypoint.py` runs the agent in the clone. Every git/gh call goes through `_run()` |
 | `marvin/llm/factory.py` | `create_llm_client()`, `create_client_from_agent_config()` |
-| `marvin/llm/` | LLM client implementations: Anthropic, Gemini, Ollama, OpenAI/vLLM |
+| `marvin/llm/` | LLM client implementations: Anthropic, Gemini, Ollama, OpenAI/vLLM. Each maps `generate()`'s `tool_choice` (`ToolChoice`) to its provider; Ollama has none, so `NONE` sends no tools |
 | `marvin/rate_limiter.py` | Thread-safe sliding-window rate limiter, keyed by agent name (`str`) |
 | `marvin/tools/registry.py` | `ToolRegistry` — maps tool names to `BaseTool` instances; serialises for each provider |
 | `marvin/tools/builtin.py` | Built-in tools (`DateTimeTool`, `MemorySearchTool`); `MemorySearchTool` is a no-op in stateless mode |
 | `marvin/tools/coding.py` | File I/O, shell exec, web fetch/search, browser, sub-agent session tools |
 | `marvin/tools/policy.py` | `ToolPolicy` — `AgentRunner`'s `before_tool_call` hook: rejects calls outside the agent's allowed tools, logs auto-approved `require_approval` calls |
 | `marvin/tools/urls.py` | `check_url()`, `safe_urlopen()` — http(s) only; refuses loopback, link-local and metadata addresses, on each redirect too |
-| `marvin/definitions.py` | S3 path length constants and enum base classes |
+| `marvin/definitions.py` | S3 path length constants, `DEFAULT_MAX_TOOL_ITERATIONS` (the step limit's default) and enum base classes |
 | `marvin/functions.py` | `get_s3_client()` (respects `S3_ENDPOINT_URL`), `uuidv7()` |
 | `tests/` | pytest tests (no Django test runner) |
 | `tests/fake_llm.py` | `FakeLLMClient` — scripted LLM for loop tests (`fake_text`, `fake_tool_calls`, `fake_error`, `fake_max_tokens`); records each request. `RecordingTool` records each tool call |

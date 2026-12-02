@@ -10,7 +10,7 @@ import itertools
 from dataclasses import dataclass
 from typing import Any
 
-from marvin.llm.base import BaseLLMClient, LLMMessage, LLMResponse, StopReason, ToolCall
+from marvin.llm.base import BaseLLMClient, LLMMessage, LLMResponse, StopReason, ToolCall, ToolChoice
 from marvin.tools.base import BaseTool, ToolResult
 
 _call_ids = itertools.count(1)
@@ -40,6 +40,7 @@ class FakeRequest:
     messages: list[LLMMessage]
     system_prompt: str | None
     tools: list[dict[str, Any]] | None
+    tool_choice: ToolChoice
     temperature: float
     max_tokens: int
 
@@ -58,6 +59,7 @@ class FakeLLMClient(BaseLLMClient):
         *,
         system_prompt: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice = ToolChoice.AUTO,
         temperature: float = 0.7,
         max_tokens: int = 4096,
         stop_sequences: list[str] | None = None,
@@ -68,6 +70,7 @@ class FakeLLMClient(BaseLLMClient):
                 messages=list(messages),
                 system_prompt=system_prompt,
                 tools=tools,
+                tool_choice=tool_choice,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )

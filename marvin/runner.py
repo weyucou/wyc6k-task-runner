@@ -5,6 +5,7 @@ import logging
 from typing import Any
 
 from marvin.context import CustomerContextBundle
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
 from marvin.llm import LLMMessage, StopReason
 from marvin.llm.factory import create_client_from_agent_config
 from marvin.loop import BeforeToolCall, LoopResult, run_tool_loop
@@ -145,7 +146,7 @@ class AgentRunner:
         system_prompt: str | None = None,
         enable_tools: bool = True,
         tool_names: list[str] | None = None,
-        max_tool_iterations: int = 10,
+        max_tool_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS,
     ) -> LoopResult:
         """Run a conversation with the agent.
 
@@ -157,7 +158,7 @@ class AgentRunner:
             system_prompt: Optional system prompt override.
             enable_tools: Whether to enable tool calling.
             tool_names: Optional tool names that narrow the agent's allowed tools.
-            max_tool_iterations: Maximum tool calling iterations.
+            max_tool_iterations: The step limit: LLM calls before the hand-off call (`run_tool_loop`).
 
         Returns:
             The run's outcome, output and message history.
@@ -203,6 +204,7 @@ class AgentRunner:
         conversation_history: list[LLMMessage] | None = None,
         system_prompt: str | None = None,
         enable_tools: bool = True,
+        max_tool_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS,
     ) -> LoopResult:
         """Simple chat interface.
 
@@ -211,6 +213,7 @@ class AgentRunner:
             conversation_history: Optional existing conversation.
             system_prompt: Optional system prompt.
             enable_tools: Whether to enable tools.
+            max_tool_iterations: The step limit: LLM calls before the hand-off call (`run_tool_loop`).
 
         Returns:
             The run's outcome and output. Its history ends with the last turn, unless that turn is an error response.
@@ -222,6 +225,7 @@ class AgentRunner:
             messages,
             system_prompt=system_prompt,
             enable_tools=enable_tools,
+            max_tool_iterations=max_tool_iterations,
         )
 
         response = result.response

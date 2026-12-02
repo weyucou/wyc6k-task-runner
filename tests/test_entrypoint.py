@@ -11,12 +11,19 @@ import pytest
 
 import entrypoint
 from marvin.context import CustomerContextBundle, MemoryEntry
-from marvin.llm.base import LLMMessage, LLMResponse
+from marvin.llm.base import LLMMessage, LLMResponse, ToolChoice
 from marvin.loop import MAX_CONTINUATIONS, FailureReason, LoopResult, RunOutcome, run_tool_loop
 from marvin.models import TaskEnvelope
 from marvin.tools import ToolRegistry
 from marvin.workspace import Workspace, WorkspaceError
-from tests.fake_llm import FakeLLMClient, fake_error, fake_max_tokens, fake_text
+from tests.fake_llm import (
+    FakeLLMClient,
+    fake_error,
+    fake_max_tokens,
+    fake_text,
+    fake_tool_call,
+    fake_tool_calls,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -402,6 +409,32 @@ class TestMainRunOutcome:
         )
 
         assert exit_code == 1
+
+    def test_envelope_step_limit_ends_the_run_with_the_hand_off(self, monkeypatch) -> None:
+        # The real AgentRunner and loop, on a scripted client: one call, then the hand-off turn.
+        monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict(max_tool_iterations=1)))
+        client = FakeLLMClient(
+            [
+                fake_tool_calls(fake_tool_call("memory_search", {"query": "issue 42"})),
+                fake_text("Done: read the issue. Remaining: the fix. Workspace: clean."),
+            ]
+        )
+        with (
+            patch("entrypoint.CredentialResolver.resolve", return_value=None),
+            patch("entrypoint.ContextBundleService") as mock_svc_cls,
+            patch("marvin.runner.create_client_from_agent_config", return_value=client),
+        ):
+            mock_svc = mock_svc_cls.return_value
+            mock_svc.pull.return_value = _make_context_bundle()
+            exit_code = entrypoint.main()
+
+        assert exit_code == 1
+        assert [request.tool_choice for request in client.requests] == [ToolChoice.AUTO, ToolChoice.NONE]
+        entry: MemoryEntry = mock_svc.push_memory.call_args.args[1]
+        assert entry.content == (
+            "## task-001\n\nOutcome: failed (step_limit)\n\n"
+            "Partial output:\n\nDone: read the issue. Remaining: the fix. Workspace: clean.\n"
+        )
 
     def test_raised_exception_logs_a_failed_outcome(self, monkeypatch, capsys) -> None:
         exit_code, mock_svc = self._run(monkeypatch, {"side_effect": RuntimeError("LLM timeout")})

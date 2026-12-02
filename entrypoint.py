@@ -89,6 +89,7 @@ async def _run_agent(envelope: TaskEnvelope, api_key: str | None, context_bundle
             envelope.task_prompt(),
             conversation_history=messages,
             enable_tools=envelope.enable_tools,
+            max_tool_iterations=envelope.max_tool_iterations,
         )
     finally:
         stop_background_processes()

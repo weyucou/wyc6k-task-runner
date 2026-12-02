@@ -12,6 +12,7 @@ from marvin.llm.base import (
     MessageRole,
     StopReason,
     ToolCall,
+    ToolChoice,
 )
 from marvin.llm.definitions import (
     AnthropicBlockTypes,
@@ -144,6 +145,7 @@ class AnthropicClient(BaseLLMClient):
         *,
         system_prompt: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice = ToolChoice.AUTO,
         temperature: float = 0.7,
         max_tokens: int = 4096,
         stop_sequences: list[str] | None = None,
@@ -161,6 +163,8 @@ class AnthropicClient(BaseLLMClient):
             max_tokens=max_tokens,
             system=system_prompt,
             tools=tools,
+            # Unset means auto. "none" forbids calls but keeps the tools, which a history with tool_use blocks needs.
+            tool_choice={"type": "none"} if tools and tool_choice == ToolChoice.NONE else None,
             stop_sequences=stop_sequences,
         )
 

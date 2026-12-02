@@ -19,6 +19,7 @@ from marvin.llm.base import (
     MessageRole,
     StopReason,
     ToolCall,
+    ToolChoice,
 )
 
 logger = logging.getLogger(__name__)
@@ -154,6 +155,7 @@ class OpenAIClient(BaseLLMClient):
         *,
         system_prompt: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice = ToolChoice.AUTO,
         temperature: float = 0.7,
         max_tokens: int = 4096,
         stop_sequences: list[str] | None = None,
@@ -177,7 +179,7 @@ class OpenAIClient(BaseLLMClient):
 
         if tools:
             request_kwargs["tools"] = tools
-            request_kwargs["tool_choice"] = "auto"
+            request_kwargs["tool_choice"] = tool_choice.value
 
         if stop_sequences:
             request_kwargs["stop"] = stop_sequences

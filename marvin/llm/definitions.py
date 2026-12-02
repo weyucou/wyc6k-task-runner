@@ -78,4 +78,5 @@ class AnthropicRequest(BaseModel):
     max_tokens: int = Field(default=4096)
     system: str | None = None
     tools: list[dict[str, Any]] | None = None
+    tool_choice: dict[str, str] | None = None
     stop_sequences: list[str] | None = None

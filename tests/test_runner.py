@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from marvin.context import CustomerContextBundle
-from marvin.llm.base import LLMMessage, LLMResponse, MessageRole, StopReason, ToolCall
-from marvin.loop import CONTINUE_PROMPT, FailureReason, RunOutcome
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
+from marvin.llm.base import LLMMessage, LLMResponse, MessageRole, StopReason, ToolCall, ToolChoice
+from marvin.loop import CONTINUE_PROMPT, STEP_LIMIT_PROMPT, FailureReason, RunOutcome
 from marvin.models import AgentConfig, LLMProvider, ToolProfile
 from marvin.runner import AgentRunner, _build_context_prefix
 from marvin.tools import ToolRegistry
@@ -212,19 +213,68 @@ class TestAgentRunnerToolLoop:
 
         result = asyncio.run(runner.run([LLMMessage.user("What is 2 + 2?")], enable_tools=True, max_tool_iterations=1))
 
-        # max_tool_iterations=1 makes the second call the capped final call, which has no tools.
+        # max_tool_iterations=1 makes the second call the step-limit hand-off: same tools, none may be called.
         assert (result.outcome, result.reason, result.text) == (
             RunOutcome.FAILED,
             FailureReason.STEP_LIMIT,
             "2 + 2 = 4",
         )
-        assert [m.role for m in result.history] == [MessageRole.USER, MessageRole.ASSISTANT, MessageRole.TOOL]
-        assert result.history[-1].content == "4"  # CalculatorTool ran through runner.registry
-        tools = runner.registry.to_anthropic_tools()
-        assert [(r.system_prompt, r.tools, r.temperature, r.max_tokens) for r in client.requests] == [
-            ("You are helpful.", tools, 0.2, 512),
-            ("You are helpful.", None, 0.2, 512),
+        assert [m.role for m in result.history] == [
+            MessageRole.USER,
+            MessageRole.ASSISTANT,
+            MessageRole.TOOL,
+            MessageRole.USER,
         ]
+        assert result.history[2].content == "4"  # CalculatorTool ran through runner.registry
+        assert result.history[3] == LLMMessage.user(STEP_LIMIT_PROMPT)
+        tools = runner.registry.to_anthropic_tools()
+        assert [(r.system_prompt, r.tools, r.tool_choice, r.temperature, r.max_tokens) for r in client.requests] == [
+            ("You are helpful.", tools, ToolChoice.AUTO, 0.2, 512),
+            ("You are helpful.", tools, ToolChoice.NONE, 0.2, 512),
+        ]
+
+
+class TestAgentRunnerStepLimit:
+    def test_chat_passes_max_tool_iterations_to_the_loop(self) -> None:
+        runner = _runner_with(RecordingTool("recording"), agent=_make_agent())
+        client = FakeLLMClient([fake_tool_calls(fake_tool_call("recording", {})), fake_text("Hand-off.")])
+        runner._client = client
+
+        result = asyncio.run(runner.chat("Go.", max_tool_iterations=1))
+
+        assert (result.outcome, result.reason, result.text) == (
+            RunOutcome.FAILED,
+            FailureReason.STEP_LIMIT,
+            "Hand-off.",
+        )
+        assert [request.tool_choice for request in client.requests] == [ToolChoice.AUTO, ToolChoice.NONE]
+        assert result.history[-2:] == [LLMMessage.user(STEP_LIMIT_PROMPT), LLMMessage.assistant("Hand-off.")]
+
+    def test_chat_defaults_to_default_max_tool_iterations(self) -> None:
+        runner = _runner_with(RecordingTool("recording"), agent=_make_agent())
+        tool_turns = [fake_tool_calls(fake_tool_call("recording", {})) for _ in range(DEFAULT_MAX_TOOL_ITERATIONS)]
+        client = FakeLLMClient([*tool_turns, fake_text("Hand-off.")])
+        runner._client = client
+
+        result = asyncio.run(runner.chat("Go."))
+
+        assert result.reason == FailureReason.STEP_LIMIT
+        assert len(client.requests) == DEFAULT_MAX_TOOL_ITERATIONS + 1
+
+    def test_history_does_not_end_with_an_unanswered_tool_call(self) -> None:
+        recording = RecordingTool("recording")
+        runner = _runner_with(recording, agent=_make_agent())
+        runner._client = FakeLLMClient(
+            [
+                fake_tool_calls(fake_tool_call("recording", {"step": 1})),
+                fake_tool_calls(fake_tool_call("recording", {"step": 2}), content="Hand-off."),
+            ]
+        )
+
+        result = asyncio.run(runner.chat("Go.", max_tool_iterations=1))
+
+        assert recording.calls == [{"step": 1}]  # the hand-off turn's call is not run
+        assert result.history[-1] == LLMMessage.assistant("Hand-off.")
 
 
 def _run_turns(

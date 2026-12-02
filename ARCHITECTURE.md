@@ -173,7 +173,8 @@ contract; it must never move into `marvin/`.
 - **Task**: `repository` (`owner/name`), `issue_url` (an issue or PR in `repository`) and `action` (`develop` | `review`). `task_prompt()` builds the agent's task from them, then appends the optional `user_message`.
 - **`agent` block** (`AgentSpec`): `provider`, `model_name` and `tool_profile` (lowercase) are required; `max_tokens`, `tools_allow` and `tools_deny` are optional. `agent_config(api_key)` builds the runner's `AgentConfig` from it. `provider: bedrock` parses, but has no client until [#80](https://github.com/weyucou/wyc6k-task-runner/issues/80).
 - **No secrets on the wire**: `agent.api_key` is rejected. `CredentialResolver.resolve()` returns the key from `anthropic_api_key_secret_id` or `ANTHROPIC_API_KEY`. Endpoints such as `base_url` come from the runner environment (`OPENAI_BASE_URL` for `vllm`).
-- **Parse errors** name the field in the pydantic `loc`: an unknown `schema_version`, a missing `repository`, a `repository` name of `.` or `..`, an `issue_url` outside `repository`. `entrypoint.py` exits `2`. Unknown fields are ignored.
+- **Step limit**: `max_tool_iterations` (default 10) caps a run's LLM calls before the hand-off call ([AgentRunner](#agentrunner)).
+- **Parse errors** name the field in the pydantic `loc`: an unknown `schema_version`, a missing `repository`, a `repository` name of `.` or `..`, an `issue_url` outside `repository`, a `max_tool_iterations` below 1. `entrypoint.py` exits `2`. Unknown fields are ignored.
 - **Runner-internal**: `session_id` (defaults to `task_id`), `conversation_history` and `enable_tools`.
 
 ## TaskEnvelope flow
@@ -198,7 +199,9 @@ SQS → poll_once() → TaskEnvelope.model_validate_json()
 
 - Returns a `LoopResult`: `outcome` (`succeeded` | `failed`), `reason` (`llm_error` | `step_limit` | `output_limit`), the output `text` and the history
 - An error response from the provider client fails the run (`llm_error`); its message goes to the log, never to memory
-- Up to 10 iterations per task. At the cap, the loop makes one final call without tools, and the run fails (`step_limit`)
+- Step limit: the envelope's `max_tool_iterations` LLM calls per task (default 10, `DEFAULT_MAX_TOOL_ITERATIONS` in `marvin/definitions.py`). At the limit, the loop appends `STEP_LIMIT_PROMPT` and makes one hand-off call, which asks for the completed work, the remaining work and the state of the workspace
+  - The hand-off call keeps the tool definitions, which a history with tool calls needs, and sets tool choice to none (`ToolChoice.NONE`): Anthropic `{"type": "none"}`, OpenAI/vLLM `"none"`, Gemini function calling mode `NONE`. Ollama has no tool choice, so it is sent no tools
+  - A tool call in the reply is not run. The run fails (`step_limit`), and the hand-off is its output text, written to memory
 - A reply cut off at `max_tokens` gets another turn: its tool calls are skipped and the model is asked to reissue them, or it is asked to continue its text. `MAX_CONTINUATIONS` (3) such replies in a row get another turn; the next one fails the run (`output_limit`)
 - Sends only the agent's allowed tools; `ToolPolicy` rejects calls to any other ([Tool System → Enforcement](#enforcement))
 - Rate limiting between LLM calls

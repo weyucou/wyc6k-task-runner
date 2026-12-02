@@ -5,6 +5,8 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
+
 
 class LLMProvider(StrEnum):
     ANTHROPIC = "anthropic"
@@ -153,7 +155,7 @@ class TaskEnvelope(BaseModel):
     # Estimated runtime, used by the control plane (wyc6k-task-manager) to pick a
     # compute backend. The runtime itself ignores it.
     duration_hint_seconds: int = 3600
-    max_tool_iterations: int = 10
+    max_tool_iterations: int = Field(default=DEFAULT_MAX_TOOL_ITERATIONS, ge=1)  # the run's step limit
     github_token_secret_id: str | None = None
     anthropic_api_key_secret_id: str | None = None
     user_message: str = ""  # optional extra instruction, appended to task_prompt()
