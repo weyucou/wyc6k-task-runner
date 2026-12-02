@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
 from marvin.models import AgentConfig, LLMProvider, TaskEnvelope, ToolProfile
 
 # Spec examples (weyucou/wyc6k-spec docs/architecture.md §TaskEnvelope), committed verbatim.
@@ -221,6 +222,8 @@ class TestTaskEnvelopeValidation:
                 id="missing-provider",
             ),
             pytest.param(_envelope_dict(agent={**AGENT, "api_key": "sk-ant-x"}), ("agent",), id="agent-api-key"),
+            pytest.param(_envelope_dict(max_tool_iterations=0), ("max_tool_iterations",), id="zero-step-limit"),
+            pytest.param(_envelope_dict(max_tool_iterations=-1), ("max_tool_iterations",), id="negative-step-limit"),
         ],
     )
     def test_invalid_field_named_in_error(self, data, loc) -> None:
@@ -269,7 +272,7 @@ class TestTaskEnvelopeValidation:
     def test_optional_fields_default(self) -> None:
         envelope = TaskEnvelope.model_validate(_envelope_dict())
         assert envelope.duration_hint_seconds == 3600
-        assert envelope.max_tool_iterations == 10
+        assert envelope.max_tool_iterations == DEFAULT_MAX_TOOL_ITERATIONS == 10
         assert envelope.github_token_secret_id is None
         assert envelope.anthropic_api_key_secret_id is None
         assert envelope.user_message == ""
