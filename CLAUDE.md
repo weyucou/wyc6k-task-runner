@@ -27,7 +27,7 @@ wyc6k-task-runner is the agent execution layer of the WYC6k multi-tenant agent h
 | `marvin/rate_limiter.py` | Thread-safe sliding-window rate limiter, keyed by agent name (`str`) |
 | `marvin/tools/registry.py` | `ToolRegistry` — maps tool names to `BaseTool` instances; serialises for each provider |
 | `marvin/tools/builtin.py` | Built-in tools (`DateTimeTool`, `MemorySearchTool`); `MemorySearchTool` is a no-op in stateless mode |
-| `marvin/tools/coding.py` | File I/O, shell exec, web fetch/search, browser, sub-agent session tools |
+| `marvin/tools/coding.py` | File I/O, search (ripgrep: `grep`, `glob`), shell exec, web fetch/search, browser, sub-agent session tools |
 | `marvin/tools/policy.py` | `ToolPolicy` — `AgentRunner`'s `before_tool_call` hook: rejects calls outside the agent's allowed tools, logs auto-approved `require_approval` calls |
 | `marvin/tools/urls.py` | `check_url()`, `safe_urlopen()` — http(s) only; refuses loopback, link-local and metadata addresses, on each redirect too |
 | `marvin/definitions.py` | S3 path length constants and enum base classes |

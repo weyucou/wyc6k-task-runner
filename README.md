@@ -183,6 +183,7 @@ The docker backend always forwards `TASK_ENVELOPE_JSON` and `CUSTOMER_ID`, plus 
 - [uv](https://docs.astral.sh/uv/) package manager
 - Docker Engine with the compose plugin (LocalStack, local Docker run)
 - AWS CLI v2 (local Docker run)
+- ripgrep (`rg`): the `grep` and `glob` tools and their tests
 
 Install commands for Ubuntu: [Setup and run on Ubuntu Linux](#setup-and-run-on-ubuntu-linux).
 
@@ -206,6 +207,8 @@ All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered vi
 | `WriteTool` | `write` | Yes | Write/overwrite a file |
 | `EditTool` | `edit` | Yes | Targeted unique-string replacement in a file |
 | `ApplyPatchTool` | `apply_patch` | Yes | Apply a unified diff patch via the `patch` CLI |
+| `GrepTool` | `grep` | No | Search file contents by regular expression via ripgrep; `path:line: text` per match |
+| `GlobTool` | `glob` | No | Find files by glob pattern via ripgrep |
 | `ExecTool` | `exec` | Yes | Run shell commands (includes `gh` CLI for GitHub) |
 | `ProcessTool` | `process` | Yes | Manage long-running background shell sessions |
 | `WebFetchTool` | `web_fetch` | No | Fetch URL content as plain text |
@@ -215,6 +218,8 @@ All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered vi
 | `ImageTool` | `image` | No | Analyze images via Claude vision |
 | `BrowserTool` | `browser` | Yes | Browser automation via Playwright |
 
+`grep` and `glob` run `rg` with a 30 s timeout and return up to `limit` results (default 100), noting when they cut the list; `grep` cuts lines at 500 characters. Both skip `.git` and whatever `.gitignore` excludes, even when `include` or the glob names it; hidden files are included.
+
 ### Tool Profiles
 
 An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, minus `tools_deny` (`AgentConfig.get_allowed_tools`, `marvin/models.py`). Names that are not registered are ignored.
@@ -222,7 +227,7 @@ An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, min
 | Profile | Tools |
 |---------|-------|
 | `minimal` | None |
-| `coding` | `apply_patch`, `askcc_run`, `browser_fetch`, `edit`, `exec`, `github_issue`, `github_pr`, `image`, `memory_retrieve`, `memory_search`, `memory_store`, `process`, `read`, `sessions_send`, `sessions_spawn`, `web_fetch`, `web_search`, `write` |
+| `coding` | `apply_patch`, `askcc_run`, `browser_fetch`, `edit`, `exec`, `github_issue`, `github_pr`, `glob`, `grep`, `image`, `memory_retrieve`, `memory_search`, `memory_store`, `process`, `read`, `sessions_send`, `sessions_spawn`, `web_fetch`, `web_search`, `write` |
 | `messaging` | None. It matches names starting with `send`, `message`, `notify`, `email`, `slack` or `telegram`; no registered tool has one |
 | `full` (default) | All registered tools |
 
@@ -239,7 +244,7 @@ An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, min
 Not enforced:
 
 - `exec` and `process` run any command as root (the agent-worker image sets no `USER`), with the worker's full environment, including `GITHUB_TOKEN` and AWS credentials. They reach any address, metadata endpoints included. The CLIs that `sessions_spawn` and `askcc_run` start run the same way.
-- No path restriction: file tools read and write, and `image` reads, any path the process can.
+- No path restriction: file tools read and write, `grep` and `glob` search, and `image` reads, any path the process can.
 - DNS rebinding: the URL check resolves the host, then the HTTP client resolves it again to connect.
 - `browser`: Chromium follows redirects and loads subresources without the check.
 - Tool output is not redacted.
@@ -259,6 +264,7 @@ Not enforced:
 |------------|-------------|---------|
 | `playwright` + Chromium | `browser` | `pip install playwright && playwright install chromium` |
 | `claude` CLI | `sessions_spawn`, `sessions_send` | Install from [Claude Code](https://claude.ai/code) |
+| ripgrep (`rg`) | `grep`, `glob` | In the agent-worker image; locally `sudo apt install ripgrep` |
 
 ## Development
 
