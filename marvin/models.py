@@ -184,14 +184,21 @@ class TaskEnvelope(BaseModel):
         # The name keys the rate limiter.
         return AgentConfig(name=f"{self.repository}#{self.action}", api_key=api_key, **self.agent.model_dump())
 
-    def task_prompt(self) -> str:
-        """Build the agent's task from repository, issue_url and action, then user_message when set."""
-        prompt = (
-            f"Repository: {self.repository}\n"
-            f"Issue: {self.issue_url}\n"
-            f"Action: {self.action}\n\n"
-            f"{_ACTION_TASKS[self.action]}"
-        )
+    def task_prompt(self, *, working_directory: str = "", work_branch: str = "") -> str:
+        """Build the agent's task: the environment block, the action's task, then user_message when set.
+
+        The block is in the spec's order (§Workspace and delivery, step 6). working_directory and work_branch are
+        left out when empty, so with no arguments the block has only repository, issue and action.
+        """
+        environment = {
+            "Working directory": working_directory,
+            "Repository": self.repository,
+            "Issue": self.issue_url,
+            "Work branch": work_branch,
+            "Action": self.action,
+        }
+        block = "\n".join(f"{name}: {value}" for name, value in environment.items() if value)
+        prompt = f"{block}\n\n{_ACTION_TASKS[self.action]}"
         if self.user_message:
             prompt += f"\n\nAdditional instructions:\n{self.user_message}"
         return prompt

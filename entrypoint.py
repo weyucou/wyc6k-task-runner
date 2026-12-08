@@ -2,13 +2,14 @@
 """One-shot Fargate/Batch entrypoint for the marvin agent worker.
 
 ECS Fargate launches one container per task with TASK_ENVELOPE_JSON set.
-Resolves credentials, pulls S3 context, clones the repository, runs the agent
-in the clone, writes a memory summary, then exits.
+Resolves credentials, pulls S3 context, clones the repository, checks out the
+work branch (develop) or the PR head (review), runs the agent in the clone,
+writes a memory summary, then exits.
 
 Exit codes:
     0 — the run succeeded
     1 — the run did not succeed: a failed outcome (llm_error, step_limit, output_limit) or a raised exception
-    2 — setup/config failure (parse, credential, context pull, or clone error)
+    2 — setup/config failure (parse, credential, context pull, clone or branch error)
 """
 
 import asyncio
@@ -27,7 +28,7 @@ from marvin.loop import LoopResult, RunOutcome
 from marvin.models import TaskEnvelope
 from marvin.runner import AgentRunner
 from marvin.tools.coding import stop_background_processes
-from marvin.workspace import Workspace, WorkspaceError, clone
+from marvin.workspace import Workspace, WorkspaceError, checkout_branch, clone
 
 _SENSITIVE_KEYS = frozenset(
     {
@@ -67,7 +68,9 @@ def configure_logging() -> None:
     )
 
 
-async def _run_agent(envelope: TaskEnvelope, api_key: str | None, context_bundle: CustomerContextBundle) -> LoopResult:
+async def _run_agent(
+    envelope: TaskEnvelope, api_key: str | None, context_bundle: CustomerContextBundle, workspace: Workspace
+) -> LoopResult:
     messages: list[LLMMessage] = []
     for msg in envelope.conversation_history:
         role = msg.get("role", "user")
@@ -86,7 +89,7 @@ async def _run_agent(envelope: TaskEnvelope, api_key: str | None, context_bundle
     )
     try:
         return await runner.chat(
-            envelope.task_prompt(),
+            envelope.task_prompt(working_directory=str(workspace.path), work_branch=workspace.branch),
             conversation_history=messages,
             enable_tools=envelope.enable_tools,
         )
@@ -113,6 +116,18 @@ def _clone_step(envelope: TaskEnvelope, log: Any) -> Workspace | None:
         log.error("Failed to clone repository", step="clone", status="failed", error=str(exc))
         return None
     log.info("Repository cloned", step="clone", status="ok", workspace=str(workspace.path))
+    return workspace
+
+
+def _branch_step(envelope: TaskEnvelope, workspace: Workspace, log: Any) -> Workspace | None:
+    """Check out the branch the agent works on in the clone. Returns None, once logged, when it fails."""
+    log.info("Checking out the work branch", step="branch", status="start")
+    try:
+        workspace = checkout_branch(workspace, envelope, os.environ.get("GITHUB_TOKEN", ""))
+    except WorkspaceError as exc:
+        log.error("Failed to check out the work branch", step="branch", status="failed", error=str(exc))
+        return None
+    log.info("Work branch checked out", step="branch", status="ok", branch=workspace.branch)
     return workspace
 
 
@@ -186,16 +201,21 @@ def main() -> int:
         return 2
     log.info("S3 context pulled", step="pull-context", status="ok")
 
-    # Step 4: Clone the repository; the agent and its tools run in the clone
+    # Step 4: Clone the repository
     workspace = _clone_step(envelope, log)
+    if workspace is None:
+        return 2
+
+    # Step 5: Check out the work branch (develop) or the PR head (review); the agent and its tools run in the clone
+    workspace = _branch_step(envelope, workspace, log)
     if workspace is None:
         return 2
     os.chdir(workspace.path)
 
-    # Step 5: Run agent
+    # Step 6: Run agent
     log.info("Running agent", step="run-agent", status="start")
     try:
-        result = asyncio.run(_run_agent(envelope, api_key, context_bundle))
+        result = asyncio.run(_run_agent(envelope, api_key, context_bundle, workspace))
     except Exception as exc:
         log.error(
             "Agent run failed",
@@ -218,7 +238,7 @@ def main() -> int:
             detail=result.detail,
         )
 
-    # Step 6: Write memory summary, for a failed run too
+    # Step 7: Write memory summary, for a failed run too
     _write_memory_step(context_service, envelope, result, log)
 
     exit_code = 0 if result.succeeded else 1

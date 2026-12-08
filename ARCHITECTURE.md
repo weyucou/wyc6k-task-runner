@@ -27,10 +27,11 @@ entrypoint.py
     1. Parse   — TaskEnvelope.model_validate_json(TASK_ENVELOPE_JSON) (v1 contract)
     2. Resolve — CredentialResolver.resolve(envelope) → GITHUB_TOKEN env var; returns the LLM api_key
     3. Pull    — ContextBundleService.pull(context_s3_prefix) → CustomerContextBundle
-    4. Clone   — workspace.clone(envelope, GITHUB_TOKEN) → <WORKSPACE_ROOT>/<mkdtemp>/<name>, then os.chdir into it
-    5. Run     — AgentRunner(agent=envelope.agent_config(api_key)).chat(envelope.task_prompt(), ...) in the clone
-    6. Memory  — ContextBundleService.push_memory(...) → daily memory file on S3: the answer, or "Outcome: failed (<reason>)" and any partial output
-    7. Exit    — 0 (run succeeded) | 1 (run failed: llm_error, step_limit, output_limit or an exception) | 2 (setup/config failure, the clone included)
+    4. Clone   — workspace.clone(envelope, GITHUB_TOKEN) → <WORKSPACE_ROOT>/<mkdtemp>/<name>
+    5. Branch  — workspace.checkout_branch(workspace, envelope, GITHUB_TOKEN) → work branch | PR head, then os.chdir into the clone
+    6. Run     — AgentRunner(agent=envelope.agent_config(api_key)).chat(envelope.task_prompt(working_directory=<clone>, work_branch=<branch>), ...) in the clone
+    7. Memory  — ContextBundleService.push_memory(...) → daily memory file on S3: the answer, or "Outcome: failed (<reason>)" and any partial output
+    8. Exit    — 0 (run succeeded) | 1 (run failed: llm_error, step_limit, output_limit or an exception) | 2 (setup/config failure, the clone and branch included)
 ```
 
 The one-shot path never polls SQS. `TASK_ENVELOPE_JSON` is injected by the ECS task definition override at launch time (see `wyc6k-infra`).
@@ -43,6 +44,16 @@ The one-shot path never polls SQS. `TASK_ENVELOPE_JSON` is injected by the ECS t
 - The token reaches git and gh only as `GH_TOKEN` in the child environment: never in the URL, argv, `.git/config`, the logs or the prompt. `WorkspaceError` messages have it replaced by `[REDACTED]`.
 - No GitHub token (neither `github_token_secret_id` nor `GITHUB_TOKEN`) exits `2`; there is no anonymous clone.
 - The coding tools resolve paths against the process cwd, so the `os.chdir` moves all of them into the clone.
+
+**Branch** (`marvin/workspace.py`, `step=branch`):
+
+- `develop` works on `branch_name(n, title)`, the title read with `gh issue view <n> --repo <repository> --json title`. The name is `<type>/<n>-<short-description>`:
+  - `<type>` comes from the title's conventional prefix (`fix(api)!:` too): `bug`/`fix` → `fix`, `chore`/`ci`/`docs`/`refactor` → `chore`, anything else or none → `feature`.
+  - `<short-description>` is the first 4 `[a-z0-9]` words after the prefix, folded to ASCII, or `issue` when none are left. The title is untrusted and reaches nothing else.
+- When `origin/<branch>` exists, `git switch <branch>` continues it: a failed run's message is redelivered, and the retry picks up the earlier work. Otherwise `git switch --no-track -c <branch> origin/<default>`, with the default branch read from `origin/HEAD`. The new branch has no upstream, so its first push needs `git push -u origin <branch>`; with `origin/<default>` as its upstream, a plain `git push` would be refused or go to the default branch.
+- `review` checks out the PR head with `gh pr checkout <n>`. A `/pull/<n>` URL names the PR. An `/issues/<n>` URL needs exactly one open PR in `repository` among the issue's `closedByPullRequestsReferences`, which lists only PRs that use a closing keyword, merged ones included; `gh pr view --json state` keeps the open ones. The branch is read back from git, since gh names it (a fork's PR can get another name).
+- The prompt starts with the environment block, in the spec's order: `Working directory`, `Repository`, `Issue`, `Work branch`, `Action`.
+- Any failure, including a review issue without exactly one open PR, exits `2` before the agent starts. `Workspace` keeps `branch`, `default_branch` and `pr_number` for the delivery check ([#120](https://github.com/weyucou/wyc6k-task-runner/issues/120)).
 
 ### Launcher flow (`marvin/launchers/`)
 
@@ -143,7 +154,7 @@ Only two boundaries are stubbed, both outside AWS:
 | Boundary | Stand-in |
 |----------|----------|
 | LLM | A scripted OpenAI-compatible endpoint on localhost. The agent reaches it through the real `OpenAIClient` (`LLMProvider.VLLM`), so tool serialisation, the tool-call loop and tool execution are production code. |
-| GitHub | A recording `gh` executable placed at the front of `PATH`, capturing each invocation's arguments and the token it ran with. The clone step reads a local bare repository: `fake_remote` (`tests/conftest.py`) maps `https://github.com/` to it with a `url.<file>.insteadOf` rule in `GIT_CONFIG_*` env vars. |
+| GitHub | A recording `gh` executable placed at the front of `PATH`, capturing each invocation's arguments and the token it ran with. The clone and branch steps read a local bare repository: `fake_remote` (`tests/conftest.py`) maps `https://github.com/` to it with a `url.<file>.insteadOf` rule in `GIT_CONFIG_*` env vars. |
 
 **Routing is not runtime code.** Choosing Lambda / Fargate / Batch belongs to
 `wyc6k-task-manager` (see the Repository Responsibility Boundary in
@@ -161,7 +172,7 @@ contract; it must never move into `marvin/`.
 | `marvin/runner.py` | `AgentRunner` — builds the prompt and tool list, applies rate limiting, runs the tool-call loop |
 | `marvin/loop.py` | `run_tool_loop()` — the tool-call loop, shared by every provider client |
 | `marvin/context.py` | `ContextBundleService` — reads customer context from S3 |
-| `marvin/workspace.py` | `clone()` — the per-run clone of the envelope's repository, with credentials and git identity |
+| `marvin/workspace.py` | `clone()` — the per-run clone of the envelope's repository, with credentials and git identity; `checkout_branch()` — the work branch or the PR head in it |
 | `marvin/llm/` | LLM clients (Anthropic, Gemini, OpenAI, Ollama) |
 | `marvin/tools/` | Tool base classes, registry, built-in tools, coding tools, `ToolPolicy` (`policy.py`), URL checks (`urls.py`) |
 | `marvin/rate_limiter.py` | Thread-safe sliding-window rate limiter (keyed by agent name) |
@@ -170,7 +181,7 @@ contract; it must never move into `marvin/`.
 
 `TaskEnvelope` (`marvin/models.py`) is the v1 wire contract, field for field. The contract lives in wyc6k-spec ([docs/architecture.md §TaskEnvelope](https://github.com/weyucou/wyc6k-spec/blob/main/docs/architecture.md#taskenvelope-sqs-message-payload), ADR-008): change it there first.
 
-- **Task**: `repository` (`owner/name`), `issue_url` (an issue or PR in `repository`) and `action` (`develop` | `review`). `task_prompt()` builds the agent's task from them, then appends the optional `user_message`.
+- **Task**: `repository` (`owner/name`), `issue_url` (an issue or PR in `repository`) and `action` (`develop` | `review`). `task_prompt()` builds the agent's task from them, then appends the optional `user_message`. Its `working_directory` and `work_branch` arguments add those lines to the environment block; `entrypoint.py` passes both, `marvin/worker.py` neither.
 - **`agent` block** (`AgentSpec`): `provider`, `model_name` and `tool_profile` (lowercase) are required; `max_tokens`, `tools_allow` and `tools_deny` are optional. `agent_config(api_key)` builds the runner's `AgentConfig` from it. `provider: bedrock` parses, but has no client until [#80](https://github.com/weyucou/wyc6k-task-runner/issues/80).
 - **No secrets on the wire**: `agent.api_key` is rejected. `CredentialResolver.resolve()` returns the key from `anthropic_api_key_secret_id` or `ANTHROPIC_API_KEY`. Endpoints such as `base_url` come from the runner environment (`OPENAI_BASE_URL` for `vllm`).
 - **Parse errors** name the field in the pydantic `loc`: an unknown `schema_version`, a missing `repository`, a `repository` name of `.` or `..`, an `issue_url` outside `repository`. `entrypoint.py` exits `2`. Unknown fields are ignored.
