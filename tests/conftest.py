@@ -3,8 +3,14 @@
 
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+
+from marvin.tools.truncate import cleanup_spill_dir
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _SEED_IDENTITY = ("-c", "user.name=Fake Remote", "-c", "user.email=fake-remote@example.com")
 
@@ -60,3 +66,10 @@ def fake_remote(tmp_path, monkeypatch) -> FakeRemote:
     monkeypatch.setenv("WORKSPACE_ROOT", str(remote.workspace_root))
     monkeypatch.chdir(Path.cwd())
     return remote
+
+
+@pytest.fixture(autouse=True)
+def _remove_spill_dir() -> Iterator[None]:
+    """Delete the spill directory a test's capped tool output created, so the next test starts without one."""
+    yield
+    cleanup_spill_dir()

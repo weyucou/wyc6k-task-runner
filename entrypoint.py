@@ -27,6 +27,7 @@ from marvin.loop import LoopResult, RunOutcome
 from marvin.models import TaskEnvelope
 from marvin.runner import AgentRunner
 from marvin.tools.coding import stop_background_processes
+from marvin.tools.truncate import cleanup_spill_dir
 from marvin.workspace import Workspace, WorkspaceError, clone
 
 _SENSITIVE_KEYS = frozenset(
@@ -92,6 +93,7 @@ async def _run_agent(envelope: TaskEnvelope, api_key: str | None, context_bundle
         )
     finally:
         stop_background_processes()
+        cleanup_spill_dir()  # after the sessions: their reader threads write into it
 
 
 def _memory_content(task_id: str, result: LoopResult) -> str:
