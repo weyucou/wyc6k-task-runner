@@ -29,8 +29,8 @@ entrypoint.py
     3. Pull    — ContextBundleService.pull(context_s3_prefix) → CustomerContextBundle
     4. Clone   — workspace.clone(envelope, GITHUB_TOKEN) → <WORKSPACE_ROOT>/<mkdtemp>/<name>, then os.chdir into it
     5. Run     — AgentRunner(agent=envelope.agent_config(api_key)).chat(envelope.task_prompt(), ...) in the clone
-    6. Memory  — ContextBundleService.push_memory(...) → daily memory file on S3
-    7. Exit    — 0 (success) | 1 (task failure) | 2 (setup/config failure, the clone included)
+    6. Memory  — ContextBundleService.push_memory(...) → daily memory file on S3: the answer, or "Outcome: failed (<reason>)" and any partial output
+    7. Exit    — 0 (run succeeded) | 1 (run failed: llm_error, step_limit, output_limit or an exception) | 2 (setup/config failure, the clone included)
 ```
 
 The one-shot path never polls SQS. `TASK_ENVELOPE_JSON` is injected by the ECS task definition override at launch time (see `wyc6k-infra`).
@@ -55,7 +55,7 @@ get_launcher()  ← COMPUTE_BACKEND
     ├─ docker: docker run --rm -e TASK_ENVELOPE_JSON -e CUSTOMER_ID … <AGENT_WORKER_IMAGE>   (blocks, heartbeats)
     └─ ecs:    ecs.run_task(FARGATE, awsvpc, containerOverrides[agent-worker]: TASK_ENVELOPE_JSON, CUSTOMER_ID)
     ↓
-entrypoint.py in the container (exit 0 | 1 | 2)
+entrypoint.py in the container (exit 0 run succeeded | 1 run failed | 2 setup failure)
     ↓
 LaunchResult.success → delete_message, else leave the message for redelivery
 ```
@@ -64,7 +64,7 @@ The body is forwarded unchanged as `TASK_ENVELOPE_JSON`; it is validated, never 
 
 | Backend | `success` means | On failure |
 |---------|-----------------|------------|
-| `docker` | the container exited `0` | exit `1`/`2` (or a docker error such as `125`) leaves the message: it is redelivered after `VISIBILITY_TIMEOUT`, then dead-lettered by the queue's redrive policy |
+| `docker` | the container exited `0`: the run succeeded | exit `1` (the run failed: `llm_error`, `step_limit`, `output_limit` or an exception), exit `2` (setup failure) or a docker error such as `125` leaves the message: it is redelivered after `VISIBILITY_TIMEOUT`, then dead-lettered by the queue's redrive policy |
 | `ecs` | ECS accepted the task (task ARN, no `failures`) | an API error or `failures` leaves the message. `run_task` is asynchronous, so failures after dispatch surface in ECS task state / CloudWatch, not SQS |
 
 - **Heartbeat**: while a container runs, the docker backend extends the message visibility every `VISIBILITY_TIMEOUT/2` (`consumer.extend_visibility`), so a long task is not launched twice. SQS caps visibility at 12 h after receipt.
@@ -184,8 +184,8 @@ SQS → poll_once() → TaskEnvelope.model_validate_json()
     → ContextBundleService.pull(context_s3_prefix)  # CLAUDE.md, SOPs, README.md, MEMORY.md, newest memory files
     → AgentRunner(agent=envelope.agent_config(api_key), session_id=str, context_bundle=CustomerContextBundle)
     → runner.chat(envelope.task_prompt(), ...)
-    → run_tool_loop()  # marvin/loop.py: one client.generate() per turn; ToolPolicy checks each tool call, ToolRegistry runs it
-    → result dict → delete SQS message
+    → run_tool_loop()  # marvin/loop.py: one client.generate() per turn; ToolPolicy checks each tool call, ToolRegistry runs it; returns LoopResult
+    → result dict → delete SQS message when the run succeeded, else leave it for redelivery (→ DLQ)
 ```
 
 ## MemorySearchTool in stateless mode
@@ -196,7 +196,10 @@ SQS → poll_once() → TaskEnvelope.model_validate_json()
 
 `marvin/runner.py` — builds the system prompt and tool list, then runs the tool-call loop: `run_tool_loop()` in `marvin/loop.py`, shared by every provider client. Clients implement single-call `generate()` only.
 
-- Up to 10 iterations per task
+- Returns a `LoopResult`: `outcome` (`succeeded` | `failed`), `reason` (`llm_error` | `step_limit` | `output_limit`), the output `text` and the history
+- An error response from the provider client fails the run (`llm_error`); its message goes to the log, never to memory
+- Up to 10 iterations per task. At the cap, the loop makes one final call without tools, and the run fails (`step_limit`)
+- A reply cut off at `max_tokens` gets another turn: its tool calls are skipped and the model is asked to reissue them, or it is asked to continue its text. `MAX_CONTINUATIONS` (3) such replies in a row get another turn; the next one fails the run (`output_limit`)
 - Sends only the agent's allowed tools; `ToolPolicy` rejects calls to any other ([Tool System → Enforcement](#enforcement))
 - Rate limiting between LLM calls
 - System prompt: the task's `context_bundle` (`CustomerContextBundle`, pulled from S3 per task), then `agent.system_prompt`. The bundle part holds CLAUDE.md, the SOPs and the project goals, then `MEMORY.md` and the newest memory entries. `pull()` reads at most `MEMORY_RECENT_ENTRIES` (default 7) memory files, and `MEMORY.md` plus the entries are capped at `MEMORY_CONTEXT_MAX_CHARS` (default 20 000) characters. `worker.py` and `entrypoint.py` both pass the bundle, so both paths send the same prompt.
@@ -223,7 +226,7 @@ A tool reports failure with `ToolResult.from_error(message, output=partial_outpu
 ```
 AgentRunner.run()
     allowed = agent.get_allowed_tools(registry.list_tools())   # once per run, ∩ tool_names if given
-    → tool list sent to the model: allowed tools only (none → generate() without tools)
+    → tool list sent to the model: allowed tools only (none → tools=None, same loop)
     → run_tool_loop(before_tool_call=ToolPolicy(allowed))
         each tool call → ToolPolicy: not allowed → "Error: Tool '<name>' is not available …"
                        → caller's hook (AgentRunner(before_tool_call=...)): a string → "Error: <reason>"

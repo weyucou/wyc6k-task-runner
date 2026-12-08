@@ -19,7 +19,7 @@ wyc6k-task-runner is the agent execution layer of the WYC6k multi-tenant agent h
 | `marvin/launchers/consumer.py` | Launcher SQS loop: validate, launch, delete the message only on success; visibility heartbeat |
 | `Dockerfile.launcher` | Launcher image for the `local-runner` compose profile (CI builds only `Dockerfile`) |
 | `marvin/runner.py` | `AgentRunner` — builds the LLM client, registers tools, sends only the agent's allowed tools, runs the tool-call loop (`run_tool_loop`) with `ToolPolicy`. System prompt = context bundle (incl. `MEMORY.md` + newest memory entries, capped at `MEMORY_CONTEXT_MAX_CHARS`) + `agent.system_prompt` |
-| `marvin/loop.py` | `run_tool_loop()` — the one tool-call loop; calls the provider client's single-call `generate()` each turn; a `before_tool_call` hook can reject a call |
+| `marvin/loop.py` | `run_tool_loop()` — the one tool-call loop; calls the provider client's single-call `generate()` each turn; a `before_tool_call` hook can reject a call; returns a `LoopResult` (`RunOutcome`, `FailureReason`) |
 | `marvin/context.py` | `ContextBundleService` — `pull()` reads customer context from S3 (only the newest `MEMORY_RECENT_ENTRIES` memory files); `push_memory()` writes daily memory entries |
 | `marvin/workspace.py` | `clone()` — clones the envelope's `repository` into a new run dir under `WORKSPACE_ROOT`, with the `gh auth git-credential` helper and the token user's git identity in `.git/config`; `entrypoint.py` runs the agent in the clone. Every git/gh call goes through `_run()` |
 | `marvin/llm/factory.py` | `create_llm_client()`, `create_client_from_agent_config()` |
@@ -86,5 +86,5 @@ Full launcher settings: README → Launcher settings.
 - Do not register a tool whose CLI or package the agent-worker image (`Dockerfile`) lacks. `REGISTERED_TOOLS` in `tests/test_tools.py` pins the registered names; update it with the README tool tables.
 - Do not open a model-supplied URL with `urlopen` — use `safe_urlopen` (`marvin/tools/urls.py`).
 - Do not put the GitHub token in a URL, argv or git config — the harness's git/gh calls go through `workspace._run()`, which passes it as `GH_TOKEN` for the `gh auth git-credential` helper.
-- Do not change the `entrypoint.py` contract (`TASK_ENVELOPE_JSON` in, exit `0`/`1`/`2` out) without updating `marvin/launchers/` — the launcher deletes SQS messages on exit `0` only.
+- Do not change the `entrypoint.py` contract (`TASK_ENVELOPE_JSON` in; exit `0` = the run succeeded, `1` = the run failed (`llm_error`/`step_limit`/`output_limit`/exception), `2` = setup failure) without updating `marvin/launchers/` — the launcher deletes SQS messages on exit `0` only.
 - Do not change `TaskEnvelope`'s wire fields here first — weyucou/wyc6k-spec owns the contract (ADR-008); land the spec change, then conform.

@@ -17,9 +17,11 @@ import pytest
 
 import entrypoint
 from marvin import workspace as workspace_module
+from marvin.loop import LoopResult, RunOutcome
 from marvin.models import TaskEnvelope
 from marvin.workspace import Workspace, WorkspaceError, clone
 from tests.conftest import FakeRemote
+from tests.fake_llm import fake_text
 
 REPOSITORY = "acme-corp/billing-api"
 TOKEN = "workspace-github-token-not-a-real-credential"
@@ -206,9 +208,9 @@ def _run_main(monkeypatch, envelope_dict: dict[str, Any]) -> tuple[int, MagicMoc
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
     agent_cwd: list[Path] = []
 
-    def chat(*_args: Any, **_kwargs: Any) -> tuple[str, list[Any]]:
+    def chat(*_args: Any, **_kwargs: Any) -> LoopResult:
         agent_cwd.append(Path.cwd())
-        return "reply", []
+        return LoopResult(fake_text("reply"), "reply", [], RunOutcome.SUCCEEDED)
 
     with (
         patch("entrypoint.CredentialResolver.resolve", return_value=None),
