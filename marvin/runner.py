@@ -5,9 +5,9 @@ import logging
 from typing import Any
 
 from marvin.context import CustomerContextBundle
-from marvin.llm import LLMMessage, LLMResponse
+from marvin.llm import LLMMessage, StopReason
 from marvin.llm.factory import create_client_from_agent_config
-from marvin.loop import BeforeToolCall, run_tool_loop
+from marvin.loop import BeforeToolCall, LoopResult, run_tool_loop
 from marvin.models import AgentConfig, ToolProfile
 from marvin.rate_limiter import rate_limiter_registry
 from marvin.tools import ToolRegistry
@@ -146,7 +146,7 @@ class AgentRunner:
         enable_tools: bool = True,
         tool_names: list[str] | None = None,
         max_tool_iterations: int = 10,
-    ) -> tuple[LLMResponse, list[LLMMessage]]:
+    ) -> LoopResult:
         """Run a conversation with the agent.
 
         Only the agent's allowed tools are sent to the model, and `ToolPolicy` rejects calls to
@@ -160,7 +160,7 @@ class AgentRunner:
             max_tool_iterations: Maximum tool calling iterations.
 
         Returns:
-            Tuple of (final response, updated message history).
+            The run's outcome, output and message history.
         """
         await self._check_rate_limit()
 
@@ -176,34 +176,25 @@ class AgentRunner:
                 prompt = f"{prefix}\n\n{prompt}" if prompt else prefix
 
         allowed = self._allowed_tools(tool_names) if enable_tools else []
+        provider = self.agent.provider if self.agent else "openai"
+        profile = self.agent.tool_profile if self.agent else ToolProfile.FULL
+        policy = ToolPolicy(self.registry, allowed, profile=profile, before_tool_call=self.before_tool_call)
         temperature = self.agent.temperature if self.agent else 0.7
         max_tokens = self.agent.max_tokens if self.agent else 4096
 
-        if allowed:
-            provider = self.agent.provider if self.agent else "openai"
-            profile = self.agent.tool_profile if self.agent else ToolProfile.FULL
-            policy = ToolPolicy(self.registry, allowed, profile=profile, before_tool_call=self.before_tool_call)
-            response, history = await run_tool_loop(
-                client,
-                messages,
-                self.get_tools_for_provider(provider, allowed),
-                self.registry,
-                system_prompt=prompt,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                max_iterations=max_tool_iterations,
-                before_tool_call=policy,
-            )
-        else:
-            response = await client.generate(
-                messages,
-                system_prompt=prompt,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
-            history = messages
-
-        return response, history
+        # A run without allowed tools goes through the loop too, so an error or a cut-off reply is
+        # handled the same way. No tools are sent, and the policy rejects any call.
+        return await run_tool_loop(
+            client,
+            messages,
+            self.get_tools_for_provider(provider, allowed) if allowed else None,
+            self.registry,
+            system_prompt=prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            max_iterations=max_tool_iterations,
+            before_tool_call=policy,
+        )
 
     async def chat(
         self,
@@ -212,7 +203,7 @@ class AgentRunner:
         conversation_history: list[LLMMessage] | None = None,
         system_prompt: str | None = None,
         enable_tools: bool = True,
-    ) -> tuple[str, list[LLMMessage]]:
+    ) -> LoopResult:
         """Simple chat interface.
 
         Args:
@@ -222,17 +213,19 @@ class AgentRunner:
             enable_tools: Whether to enable tools.
 
         Returns:
-            Tuple of (assistant response text, updated history).
+            The run's outcome and output. Its history ends with the last turn, unless that turn is an error response.
         """
         messages = list(conversation_history or [])
         messages.append(LLMMessage.user(user_message))
 
-        response, history = await self.run(
+        result = await self.run(
             messages,
             system_prompt=system_prompt,
             enable_tools=enable_tools,
         )
 
-        history.append(LLMMessage.assistant(response.content, response.tool_calls if response.has_tool_calls else None))
+        response = result.response
+        if response.stop_reason != StopReason.ERROR:
+            result.history.append(LLMMessage.assistant(response.content, response.tool_calls or None))
 
-        return response.content, history
+        return result
