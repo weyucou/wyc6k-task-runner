@@ -236,6 +236,8 @@ def main() -> int:
             outcome=result.outcome,
             reason=result.reason,
             detail=result.detail,
+            error_class=result.error_class,
+            attempts=result.attempts,
         )
 
     # Step 7: Write memory summary, for a failed run too
@@ -243,7 +245,14 @@ def main() -> int:
 
     exit_code = 0 if result.succeeded else 1
     log_exit = log.info if result.succeeded else log.error
-    log_exit("Task complete", step="exit", exit_code=exit_code, outcome=result.outcome, reason=result.reason)
+    log_exit(
+        "Task complete",
+        step="exit",
+        exit_code=exit_code,
+        outcome=result.outcome,
+        reason=result.reason,
+        error_class=result.error_class,
+    )
     return exit_code
 
 

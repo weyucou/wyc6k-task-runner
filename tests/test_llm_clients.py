@@ -1,11 +1,15 @@
 # Copyright (c) 2026 MNKT
-"""Tests for LLM client requests and reply parsing, checked against the installed provider SDKs."""
+"""Tests for LLM client requests, reply parsing and errors, checked against the installed provider SDKs."""
 
 import inspect
+from functools import partial
+from pkgutil import resolve_name
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import httpx2
 import pytest
 from anthropic import AsyncAnthropic
 from google import genai
@@ -18,6 +22,7 @@ from marvin.llm.base import LLMMessage, StopReason, ToolCall
 from marvin.llm.gemini_client import GeminiClient
 from marvin.llm.ollama_client import OllamaClient
 from marvin.llm.openai_client import OpenAIClient
+from marvin.llm.retry import ErrorClass, ProviderError
 from marvin.loop import run_tool_loop
 from marvin.tools import ToolRegistry
 from marvin.tools.builtin import CalculatorTool
@@ -280,3 +285,209 @@ class TestOpenAIClient:
         assert kwargs["temperature"] == 0.3
         assert kwargs["tool_choice"] == "auto"
         _assert_sdk_accepts(AsyncOpenAI(api_key="x").chat.completions.create, kwargs)
+
+
+# Per provider: our client, the SDK client class it builds, the SDK's HTTP library, and the argument that gives the
+# SDK client a transport.
+PROVIDERS: dict[str, Any] = {
+    "anthropic": (
+        AnthropicClient,
+        "anthropic.AsyncAnthropic",
+        httpx2,
+        lambda transport: {"http_client": httpx2.AsyncClient(transport=transport)},
+    ),
+    "openai": (
+        OpenAIClient,
+        "openai.AsyncOpenAI",
+        httpx2,
+        lambda transport: {"http_client": httpx2.AsyncClient(transport=transport)},
+    ),
+    "gemini": (
+        GeminiClient,
+        "google.genai.Client",
+        httpx2,
+        lambda transport: {"http_options": {"httpx_async_client": httpx2.AsyncClient(transport=transport)}},
+    ),
+    "ollama": (OllamaClient, "ollama.AsyncClient", httpx, lambda transport: {"transport": transport}),
+}
+
+
+async def _raised_error(
+    provider: str, reply: Exception | tuple[int, dict[str, Any] | str], headers: dict[str, str] | None = None
+) -> ProviderError:
+    """The error `generate` raises when the server gives `reply`: a status and body, or a transport error.
+
+    The SDK client is the one `generate` builds, on a mock transport, so its retry setting is under test.
+    """
+    client_class, sdk_client, http, transport_argument = PROVIDERS[provider]
+    requests: list[Any] = []
+
+    def answer(request: Any) -> Any:
+        requests.append(request)
+        if isinstance(reply, Exception):
+            raise reply
+        status_code, body = reply
+        content = {"text": body} if isinstance(body, str) else {"json": body}
+        return http.Response(status_code, headers=headers, **content)
+
+    on_transport = partial(resolve_name(sdk_client), **transport_argument(http.MockTransport(answer)))
+    with patch(sdk_client, on_transport), pytest.raises(ProviderError) as raised:
+        await client_class(api_key="x").generate(MESSAGES)
+
+    assert len(requests) == 1  # no retries by the SDK
+    assert raised.value.__cause__ is not None  # the SDK's exception, for the traceback
+    return raised.value
+
+
+def _anthropic_error(message: str, error_code: str | None = None) -> dict[str, Any]:
+    details = {"details": {"error_code": error_code}} if error_code else {}
+    return {"type": "error", "error": {"type": "some_error", "message": message, **details}}
+
+
+def _openai_error(message: str, code: str | int | None = None) -> dict[str, Any]:
+    return {"error": {"message": message, "type": "some_error", "param": None, "code": code}}
+
+
+def _gemini_error(message: str, *details: dict[str, Any]) -> dict[str, Any]:
+    return {"error": {"code": 0, "message": message, "status": "SOME_STATUS", "details": list(details)}}
+
+
+def _gemini_quota_failure(quota_id: str) -> dict[str, Any]:
+    return {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": quota_id}]}
+
+
+# Gemini sends this message for a per-minute limit and for a per-day limit.
+GEMINI_QUOTA_MESSAGE = "You exceeded your current quota, please check your plan and billing details."
+GEMINI_RETRY_INFO = {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "38.5s"}
+
+
+class TestProviderErrors:
+    @pytest.mark.parametrize(
+        ("provider", "status_code", "body", "error_class"),
+        [
+            pytest.param("anthropic", 529, _anthropic_error("Overloaded"), "transient", id="anthropic-overloaded"),
+            pytest.param("anthropic", 502, "<html>Bad gateway</html>", "transient", id="anthropic-not-json"),
+            pytest.param("anthropic", 401, _anthropic_error("invalid x-api-key"), "fatal", id="anthropic-auth"),
+            pytest.param(
+                "anthropic", 400, _anthropic_error("prompt is too long"), "context_overflow", id="anthropic-overflow"
+            ),
+            pytest.param(
+                "anthropic",
+                429,
+                _anthropic_error("Paused.", "enforced_spend_limit_reached"),
+                "quota",
+                id="anthropic-spend-limit",
+            ),
+            pytest.param("openai", 503, _openai_error("Overloaded"), "transient", id="openai-overloaded"),
+            pytest.param("openai", 404, _openai_error("No such model", "model_not_found"), "fatal", id="openai-model"),
+            pytest.param(
+                "openai",
+                400,
+                _openai_error("Your input exceeds the context window.", "context_length_exceeded"),
+                "context_overflow",
+                id="openai-overflow",
+            ),
+            pytest.param(
+                "openai",
+                400,
+                _openai_error("This model's maximum context length is 8192 tokens.", 400),
+                "context_overflow",
+                id="vllm-overflow",
+            ),
+            pytest.param(
+                "openai", 429, _openai_error("Too many requests", "insufficient_quota"), "quota", id="openai-quota"
+            ),
+            pytest.param("gemini", 503, _gemini_error("Overloaded"), "transient", id="gemini-overloaded"),
+            pytest.param("gemini", 502, "<html>Bad gateway</html>", "transient", id="gemini-not-json"),
+            pytest.param("gemini", 400, _gemini_error("API key not valid"), "fatal", id="gemini-auth"),
+            pytest.param(
+                "gemini",
+                400,
+                _gemini_error("The input token count (12) exceeds the maximum number of tokens allowed (10)."),
+                "context_overflow",
+                id="gemini-overflow",
+            ),
+            pytest.param("gemini", 402, _gemini_error("Prepay credits depleted"), "quota", id="gemini-credits"),
+            pytest.param(
+                "gemini",
+                429,
+                _gemini_error(GEMINI_QUOTA_MESSAGE, _gemini_quota_failure("GenerateRequestsPerDayPerProjectPerModel")),
+                "quota",
+                id="gemini-per-day",
+            ),
+            pytest.param(
+                "gemini",
+                429,
+                _gemini_error(
+                    GEMINI_QUOTA_MESSAGE, _gemini_quota_failure("GenerateRequestsPerMinutePerProjectPerModel")
+                ),
+                "transient",
+                id="gemini-per-minute",
+            ),
+            pytest.param("gemini", 429, _gemini_error(GEMINI_QUOTA_MESSAGE), "transient", id="gemini-no-quota-id"),
+            pytest.param("gemini", 429, "Too many requests", "transient", id="gemini-429-not-json"),
+            pytest.param("ollama", 503, {"error": "server busy"}, "transient", id="ollama-busy"),
+            pytest.param("ollama", 404, {"error": "model 'x' not found"}, "fatal", id="ollama-model"),
+            pytest.param(
+                "ollama",
+                400,
+                {"error": "the prompt is longer than the context length currently available to the model"},
+                "context_overflow",
+                id="ollama-overflow",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_http_error(
+        self, provider: str, status_code: int, body: dict[str, Any] | str, error_class: str
+    ) -> None:
+        error = await _raised_error(provider, (status_code, body))
+
+        assert (error.error_class, error.status_code) == (error_class, status_code)
+
+    @pytest.mark.parametrize(
+        ("provider", "error"),
+        [
+            pytest.param("anthropic", httpx2.RemoteProtocolError("Server disconnected"), id="anthropic-dropped"),
+            pytest.param("anthropic", httpx2.ReadTimeout(""), id="anthropic-timeout"),
+            pytest.param("openai", httpx2.RemoteProtocolError("Server disconnected"), id="openai-dropped"),
+            pytest.param("openai", httpx2.ReadTimeout(""), id="openai-timeout"),
+            pytest.param("gemini", httpx2.RemoteProtocolError("Server disconnected"), id="gemini-dropped"),
+            pytest.param("gemini", httpx2.ReadTimeout(""), id="gemini-timeout"),
+            pytest.param("ollama", httpx.ConnectError("Connection refused"), id="ollama-refused"),
+            pytest.param("ollama", httpx.RemoteProtocolError("Server disconnected"), id="ollama-dropped"),
+            pytest.param("ollama", httpx.ReadTimeout(""), id="ollama-timeout"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_transport_error_is_transient(self, provider: str, error: Exception) -> None:
+        raised = await _raised_error(provider, error)
+
+        assert (raised.error_class, raised.status_code) == (ErrorClass.TRANSIENT, None)
+        assert type(raised.__cause__).__name__ in str(raised)  # some transport errors have no message
+
+    @pytest.mark.parametrize("provider", list(PROVIDERS))
+    @pytest.mark.asyncio
+    async def test_unparseable_reply_is_fatal(self, provider: str) -> None:
+        error = await _raised_error(provider, (200, "<html>Not the API</html>"))
+
+        assert (error.error_class, error.status_code) == (ErrorClass.FATAL, None)
+
+    @pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini"])
+    @pytest.mark.asyncio
+    async def test_response_headers_are_read(self, provider: str) -> None:
+        body = {"error": {"message": "Slow down"}}
+
+        error = await _raised_error(provider, (429, body), {"Retry-After": "1"})
+        assert (error.error_class, error.retry_after) == (ErrorClass.TRANSIENT, 1)
+
+        error = await _raised_error(provider, (500, body), {"X-Should-Retry": "false"})
+        assert error.error_class is ErrorClass.FATAL
+
+    @pytest.mark.asyncio
+    async def test_gemini_retry_info_is_the_retry_after(self) -> None:
+        body = _gemini_error(GEMINI_QUOTA_MESSAGE, GEMINI_RETRY_INFO)
+
+        error = await _raised_error("gemini", (429, body), {"Retry-After": "1"})
+
+        assert (error.error_class, error.retry_after) == (ErrorClass.TRANSIENT, 38.5)

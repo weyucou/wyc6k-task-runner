@@ -5,8 +5,9 @@ import logging
 from typing import Any
 
 from marvin.context import CustomerContextBundle
-from marvin.llm import LLMMessage, StopReason
+from marvin.llm import LLMMessage
 from marvin.llm.factory import create_client_from_agent_config
+from marvin.llm.retry import RetryPolicy
 from marvin.loop import BeforeToolCall, LoopResult, run_tool_loop
 from marvin.models import AgentConfig, ToolProfile
 from marvin.rate_limiter import rate_limiter_registry
@@ -53,6 +54,7 @@ class AgentRunner:
         session_id: str | None = None,
         context_bundle: CustomerContextBundle | None = None,
         before_tool_call: BeforeToolCall | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         """Initialize the agent runner.
 
@@ -66,12 +68,14 @@ class AgentRunner:
                 system prompt passed to run().
             before_tool_call: Optional hook run before each allowed tool call;
                 a returned string rejects the call (see `ToolPolicy`).
+            retry_policy: Optional policy for retrying failed LLM calls (see `run_tool_loop`).
         """
         self.agent = agent
         self.registry = registry or ToolRegistry()
         self._client = None
         self.context_bundle = context_bundle
         self.before_tool_call = before_tool_call
+        self.retry_policy = retry_policy
 
         if register_builtins:
             register_builtin_tools(self.registry, session_id=session_id)
@@ -194,6 +198,7 @@ class AgentRunner:
             max_tokens=max_tokens,
             max_iterations=max_tool_iterations,
             before_tool_call=policy,
+            retry_policy=self.retry_policy,
         )
 
     async def chat(
@@ -213,7 +218,7 @@ class AgentRunner:
             enable_tools: Whether to enable tools.
 
         Returns:
-            The run's outcome and output. Its history ends with the last turn, unless that turn is an error response.
+            The run's outcome and output. Its history ends with the last turn, unless the LLM call for it failed.
         """
         messages = list(conversation_history or [])
         messages.append(LLMMessage.user(user_message))
@@ -225,7 +230,7 @@ class AgentRunner:
         )
 
         response = result.response
-        if response.stop_reason != StopReason.ERROR:
+        if response is not None:
             result.history.append(LLMMessage.assistant(response.content, response.tool_calls or None))
 
         return result

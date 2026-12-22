@@ -173,7 +173,7 @@ contract; it must never move into `marvin/`.
 | `marvin/loop.py` | `run_tool_loop()` — the tool-call loop, shared by every provider client |
 | `marvin/context.py` | `ContextBundleService` — reads customer context from S3 |
 | `marvin/workspace.py` | `clone()` — the per-run clone of the envelope's repository, with credentials and git identity; `checkout_branch()` — the work branch or the PR head in it |
-| `marvin/llm/` | LLM clients (Anthropic, Gemini, OpenAI, Ollama) |
+| `marvin/llm/` | LLM clients (Anthropic, Gemini, OpenAI, Ollama); error classes and the retry policy (`retry.py`) |
 | `marvin/tools/` | Tool base classes, registry, built-in tools, coding tools, `ToolPolicy` (`policy.py`), URL checks (`urls.py`) |
 | `marvin/rate_limiter.py` | Thread-safe sliding-window rate limiter (keyed by agent name) |
 
@@ -195,7 +195,7 @@ SQS → poll_once() → TaskEnvelope.model_validate_json()
     → ContextBundleService.pull(context_s3_prefix)  # fetch CLAUDE.md, SOPs, memories
     → AgentRunner(agent=envelope.agent_config(api_key), session_id=str)
     → runner.chat(envelope.task_prompt(), ...)
-    → run_tool_loop()  # marvin/loop.py: one client.generate() per turn; ToolPolicy checks each tool call, ToolRegistry runs it; returns LoopResult
+    → run_tool_loop()  # marvin/loop.py: one client.generate() per turn, retried on a transient error; ToolPolicy checks each tool call, ToolRegistry runs it; returns LoopResult
     → result dict → delete SQS message when the run succeeded, else leave it for redelivery (→ DLQ)
 ```
 
@@ -208,7 +208,7 @@ SQS → poll_once() → TaskEnvelope.model_validate_json()
 `marvin/runner.py` — builds the system prompt and tool list, then runs the tool-call loop: `run_tool_loop()` in `marvin/loop.py`, shared by every provider client. Clients implement single-call `generate()` only.
 
 - Returns a `LoopResult`: `outcome` (`succeeded` | `failed`), `reason` (`llm_error` | `step_limit` | `output_limit`), the output `text` and the history
-- An error response from the provider client fails the run (`llm_error`); its message goes to the log, never to memory
+- A failed LLM call fails the run (`llm_error`), unless [a retry](#errors-and-retries) succeeds; the error goes to the log, never to memory
 - Up to 10 iterations per task. At the cap, the loop makes one final call without tools, and the run fails (`step_limit`)
 - A reply cut off at `max_tokens` gets another turn: its tool calls are skipped and the model is asked to reissue them, or it is asked to continue its text. `MAX_CONTINUATIONS` (3) such replies in a row get another turn; the next one fails the run (`output_limit`)
 - Sends only the agent's allowed tools; `ToolPolicy` rejects calls to any other ([Tool System → Enforcement](#enforcement))
@@ -272,6 +272,22 @@ What is not enforced (root `exec` with the full environment, paths, DNS rebindin
 - OpenAI / vLLM
 
 Provider and model are set per task, by the envelope's `agent` block.
+
+### Errors and retries
+
+A client raises a failed API call as a `ProviderError` with an `ErrorClass`. `generate_with_retry()` (`marvin/llm/retry.py`) wraps each `generate()` call and retries `transient` errors. The SDKs' own retries are off, so attempts are not multiplied.
+
+| Class | Errors | Retried |
+|-------|--------|---------|
+| `transient` | 408, 409, 429, 5xx; a dropped connection or a timeout | Yes |
+| `quota` | 402; a 400 or 429 that says a quota, credit balance or spend limit is used up | No |
+| `context_overflow` | 413; a message that says the conversation is over the context limit | No |
+| `fatal` | Any other status (auth, invalid request); a reply that cannot be parsed | No |
+
+- The delay is the server's `retry-after-ms` or `retry-after` (Gemini: `RetryInfo`), else a backoff: 2 s, doubled up to 10 s. When the server asks for more than 60 s, the call fails at once. Settings: [README → LLM retry settings](README.md#llm-retry-settings)
+- `x-should-retry` from the server overrides `transient` and `fatal`
+- Gemini says "quota" in a per-minute 429 too: it is `quota` only when the violated quota's ID names a daily one
+- Each retry logs its attempt number, delay and class. An error that ends the run is logged with `error_class` and `attempts`
 
 ## Multi-Tenancy
 

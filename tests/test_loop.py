@@ -1,12 +1,15 @@
 # Copyright (c) 2026 MNKT
 """Tests for the shared tool-call loop, driven by the scripted FakeLLMClient."""
 
+import logging
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
 
+from marvin import settings
 from marvin.llm.base import LLMMessage, MessageRole, ToolCall
+from marvin.llm.retry import ErrorClass
 from marvin.loop import (
     CONTINUE_PROMPT,
     MAX_CONTINUATIONS,
@@ -22,8 +25,9 @@ from marvin.tools.coding import ExecTool
 from tests.fake_llm import (
     FakeLLMClient,
     RecordingTool,
-    fake_error,
     fake_max_tokens,
+    fake_provider_error,
+    fake_retry_policy,
     fake_text,
     fake_tool_call,
     fake_tool_calls,
@@ -261,32 +265,35 @@ class TestRunToolLoop:
     async def test_error_at_the_iteration_cap_is_an_llm_error(self, registry: ToolRegistry) -> None:
         tools = registry.to_anthropic_tools()
         client = FakeLLMClient(
-            [fake_tool_calls(fake_tool_call("calculator", {"expression": "2 + 2"})), fake_error("overloaded")]
+            [
+                fake_tool_calls(fake_tool_call("calculator", {"expression": "2 + 2"})),
+                fake_provider_error(ErrorClass.CONTEXT_OVERFLOW),
+            ]
         )
 
         result = await run_tool_loop(client, [QUESTION], tools, registry, max_iterations=1)
 
-        assert (result.outcome, result.reason, result.detail, result.text) == (
+        assert (result.outcome, result.reason, result.error_class, result.text) == (
             RunOutcome.FAILED,
             FailureReason.LLM_ERROR,
-            "Error: overloaded",
+            ErrorClass.CONTEXT_OVERFLOW,
             "",
         )
         assert [request.tools for request in client.requests] == [tools, None]
 
     @pytest.mark.asyncio
     async def test_llm_error_fails_the_run(self, registry: ToolRegistry) -> None:
-        error = fake_error("rate limited")
-        client = FakeLLMClient([error])
+        client = FakeLLMClient([fake_provider_error(ErrorClass.QUOTA)])
 
         result = await run_tool_loop(client, [QUESTION], registry.to_anthropic_tools(), registry)
 
-        assert result.response is error
+        assert result.response is None
         assert (result.outcome, result.reason, result.detail) == (
             RunOutcome.FAILED,
             FailureReason.LLM_ERROR,
-            "Error: rate limited",
+            "quota: scripted error (after 1 attempt)",
         )
+        assert (result.error_class, result.attempts) == (ErrorClass.QUOTA, 1)
         assert not result.succeeded
         # The error message is the failure's detail: it is neither output nor a turn in the history.
         assert result.text == ""
@@ -296,11 +303,11 @@ class TestRunToolLoop:
     @pytest.mark.asyncio
     async def test_llm_error_after_a_tool_round(self, registry: ToolRegistry) -> None:
         call = fake_tool_call("calculator", {"expression": "2 + 2"})
-        client = FakeLLMClient([fake_tool_calls(call), fake_error("overloaded")])
+        client = FakeLLMClient([fake_tool_calls(call), fake_provider_error(ErrorClass.FATAL)])
 
         result = await run_tool_loop(client, [QUESTION], registry.to_anthropic_tools(), registry)
 
-        assert (result.reason, result.detail) == (FailureReason.LLM_ERROR, "Error: overloaded")
+        assert (result.reason, result.error_class) == (FailureReason.LLM_ERROR, ErrorClass.FATAL)
         assert len(client.requests) == 2
         # The tool ran before the error.
         assert [(m.role, m.content) for m in result.history] == [
@@ -311,15 +318,77 @@ class TestRunToolLoop:
 
     @pytest.mark.asyncio
     async def test_llm_error_keeps_the_earlier_partial_text(self, registry: ToolRegistry) -> None:
-        client = FakeLLMClient([fake_max_tokens("The answer"), fake_error("overloaded")])
+        client = FakeLLMClient([fake_max_tokens("The answer"), fake_provider_error(ErrorClass.FATAL)])
 
         result = await run_tool_loop(client, [QUESTION], registry.to_anthropic_tools(), registry)
 
-        assert (result.reason, result.detail, result.text) == (
-            FailureReason.LLM_ERROR,
-            "Error: overloaded",
-            "The answer",
+        assert (result.reason, result.text) == (FailureReason.LLM_ERROR, "The answer")
+
+    @pytest.mark.asyncio
+    async def test_llm_error_is_logged_with_its_traceback(
+        self, registry: ToolRegistry, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        error = fake_provider_error(ErrorClass.FATAL)
+
+        with caplog.at_level(logging.ERROR, logger="marvin.loop"):
+            await run_tool_loop(FakeLLMClient([error]), [QUESTION], None, registry)
+
+        [record] = caplog.records
+        assert record.getMessage() == "LLM call failed: fatal: scripted error (after 1 attempt)"
+        assert record.exc_info is not None
+        assert record.exc_info[1] is error
+
+    @pytest.mark.asyncio
+    async def test_transient_errors_are_retried_in_every_turn(self, registry: ToolRegistry) -> None:
+        tools = registry.to_anthropic_tools()
+        client = FakeLLMClient(
+            [
+                fake_provider_error(ErrorClass.TRANSIENT),
+                fake_tool_calls(fake_tool_call("calculator", {"expression": "2 + 2"})),
+                fake_provider_error(ErrorClass.TRANSIENT),
+                fake_provider_error(ErrorClass.TRANSIENT),
+                fake_text("4"),
+            ]
         )
+        policy, delays = fake_retry_policy()
+
+        result = await run_tool_loop(client, [QUESTION], tools, registry, max_iterations=2, retry_policy=policy)
+
+        # A retry is not an iteration, and each turn starts with a full retry budget.
+        assert (result.outcome, result.text) == (RunOutcome.SUCCEEDED, "4")
+        assert delays == [2, 2, 4]
+        assert [request.tools for request in client.requests] == [tools] * 5
+
+    @pytest.mark.asyncio
+    async def test_transient_error_is_retried_in_the_final_call(self, registry: ToolRegistry) -> None:
+        client = FakeLLMClient([fake_provider_error(ErrorClass.TRANSIENT), fake_text("Stopping here.")])
+        policy, delays = fake_retry_policy()
+
+        result = await run_tool_loop(client, [QUESTION], None, registry, max_iterations=0, retry_policy=policy)
+
+        assert (result.reason, result.text, delays) == (FailureReason.STEP_LIMIT, "Stopping here.", [2])
+
+    @pytest.mark.asyncio
+    async def test_exhausted_retries_fail_the_run_with_the_last_error_class(self, registry: ToolRegistry) -> None:
+        client = FakeLLMClient([fake_provider_error(ErrorClass.TRANSIENT) for _ in range(3)])
+        policy, delays = fake_retry_policy(max_retries=2)
+
+        result = await run_tool_loop(client, [QUESTION], None, registry, retry_policy=policy)
+
+        assert (result.outcome, result.reason) == (RunOutcome.FAILED, FailureReason.LLM_ERROR)
+        assert (result.error_class, result.attempts) == (ErrorClass.TRANSIENT, 3)
+        assert delays == [2, 4]
+
+    @pytest.mark.asyncio
+    async def test_default_retry_policy_comes_from_the_settings(
+        self, registry: ToolRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "LLM_MAX_RETRIES", 0)
+        client = FakeLLMClient([fake_provider_error(ErrorClass.TRANSIENT)])
+
+        result = await run_tool_loop(client, [QUESTION], None, registry)
+
+        assert (result.error_class, result.attempts) == (ErrorClass.TRANSIENT, 1)
 
     @pytest.mark.asyncio
     async def test_truncated_tool_calls_are_not_run(self, registry: ToolRegistry) -> None:
