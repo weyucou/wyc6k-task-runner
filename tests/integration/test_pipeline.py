@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import pytest
 
 import entrypoint
-from marvin import worker
+from marvin import settings, worker
 from marvin.functions import get_s3_client
 from marvin.models import TaskEnvelope
 from tests.integration.conftest import (
@@ -288,6 +288,7 @@ class TestFailedRunPath:
     """A run that fails exits 1, so the launcher leaves its message for redelivery."""
 
     def test_llm_api_error_exits_1_and_memory_records_the_outcome(self, monkeypatch, pipeline: Pipeline) -> None:
+        monkeypatch.setattr(settings, "LLM_RETRY_BASE_DELAY_SECONDS", 0)  # no real sleeping
         pipeline.llm.script([])  # the stub answers every request with HTTP 500
         envelope = make_envelope(
             task_id="task-review-005",
@@ -298,9 +299,10 @@ class TestFailedRunPath:
 
         assert _run_inline(monkeypatch, json.dumps(envelope)) == 1
 
+        assert len(pipeline.llm.requests) == settings.LLM_MAX_RETRIES + 1  # no retries by the SDK on top
         memory = _read_daily_memory(pipeline.s3_context_prefix)
         assert "## task-review-005\n\nOutcome: failed (llm_error)\n" in memory
-        assert "Error:" not in memory
+        assert "no scripted turns configured" not in memory  # the stub's error message
 
 
 class TestFailedTaskDlqPath:

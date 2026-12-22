@@ -8,9 +8,10 @@ This client works with:
 """
 
 import json
-import logging
 import os
 from typing import Any
+
+import openai
 
 from marvin.llm.base import (
     BaseLLMClient,
@@ -20,8 +21,7 @@ from marvin.llm.base import (
     StopReason,
     ToolCall,
 )
-
-logger = logging.getLogger(__name__)
+from marvin.llm.retry import ErrorClass, ProviderError
 
 _DEFAULT_MODEL = "gpt-4o"
 
@@ -44,18 +44,14 @@ class OpenAIClient(BaseLLMClient):
     def _get_client(self) -> Any:
         """Get or create the OpenAI client."""
         if self._client is None:
-            try:
-                from openai import AsyncOpenAI  # noqa: PLC0415
-            except ImportError as err:
-                raise ImportError("openai package required: uv add openai") from err
-
             client_kwargs: dict[str, Any] = {}
             if self.api_key:
                 client_kwargs["api_key"] = self.api_key
             if self.base_url:
                 client_kwargs["base_url"] = self.base_url
 
-            self._client = AsyncOpenAI(**client_kwargs)
+            # marvin/llm/retry.py retries; the SDK's own retries would multiply the attempts.
+            self._client = openai.AsyncOpenAI(max_retries=0, **client_kwargs)
         return self._client
 
     def _convert_messages(self, messages: list[LLMMessage]) -> list[dict[str, Any]]:
@@ -148,6 +144,14 @@ class OpenAIClient(BaseLLMClient):
             raw_response=response.model_dump() if hasattr(response, "model_dump") else None,
         )
 
+    def _to_provider_error(self, exc: Exception) -> ProviderError:
+        """Classify an exception from an API call."""
+        if isinstance(exc, openai.APIConnectionError):  # a timeout too
+            return ProviderError(repr(exc), ErrorClass.TRANSIENT)
+        if isinstance(exc, openai.APIStatusError):
+            return ProviderError.from_response(exc.status_code, exc.message, exc.response.headers, code=exc.code)
+        return ProviderError(repr(exc), ErrorClass.FATAL)
+
     async def generate(
         self,
         messages: list[LLMMessage],
@@ -187,10 +191,5 @@ class OpenAIClient(BaseLLMClient):
             return self._parse_response(response)
         except ImportError:
             raise
-        except Exception as e:  # noqa: BLE001
-            logger.exception("OpenAI API error")
-            return LLMResponse(
-                content=f"Error: {e}",
-                stop_reason=StopReason.ERROR,
-                model=self.model or "",
-            )
+        except Exception as e:
+            raise self._to_provider_error(e) from e

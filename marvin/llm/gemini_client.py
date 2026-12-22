@@ -1,9 +1,13 @@
 # Copyright (c) 2026 MNKT
 """Google Gemini LLM client with tool support."""
 
-import logging
 import os
+from http import HTTPStatus
 from typing import Any
+
+import httpx2
+from google import genai
+from google.genai import errors
 
 from marvin.llm.base import (
     BaseLLMClient,
@@ -13,10 +17,17 @@ from marvin.llm.base import (
     StopReason,
     ToolCall,
 )
-
-logger = logging.getLogger(__name__)
+from marvin.llm.retry import ErrorClass, ProviderError, parse_retry_after
 
 _DEFAULT_MODEL = "gemini-3.6-flash"
+
+
+def _error_details(body: Any) -> list[dict[str, Any]]:
+    """The details of an error body: `QuotaFailure` names the quotas, `RetryInfo` holds the delay."""
+    try:
+        return body["error"]["details"]
+    except KeyError, TypeError:  # none, or a body that did not come from the API
+        return []
 
 
 class GeminiClient(BaseLLMClient):
@@ -37,11 +48,6 @@ class GeminiClient(BaseLLMClient):
     def _get_client(self) -> Any:
         """Get or create the Gemini client."""
         if self._client is None:
-            try:
-                from google import genai  # noqa: PLC0415
-            except ImportError as err:
-                raise ImportError("google-genai package required: uv add google-genai") from err
-
             self._client = genai.Client(api_key=self.api_key)
         return self._client
 
@@ -179,6 +185,32 @@ class GeminiClient(BaseLLMClient):
             model=self.model or _DEFAULT_MODEL,
         )
 
+    def _to_provider_error(self, exc: Exception) -> ProviderError:
+        """Classify an exception from an API call."""
+        if isinstance(exc, httpx2.TransportError):
+            return ProviderError(repr(exc), ErrorClass.TRANSIENT)
+        if not isinstance(exc, errors.APIError):
+            return ProviderError(repr(exc), ErrorClass.FATAL)
+
+        message = exc.message or str(exc)
+        headers = getattr(exc.response, "headers", {})
+        if exc.code != HTTPStatus.TOO_MANY_REQUESTS:
+            return ProviderError.from_response(exc.code, message, headers)
+
+        # A 429's message says "quota" for a per-minute limit too. Only the ID of the quota tells them apart.
+        details = _error_details(exc.details)
+        quota_ids = [violation.get("quotaId", "") for detail in details for violation in detail.get("violations", [])]
+        daily = any("PerDay" in quota_id or "Daily" in quota_id for quota_id in quota_ids)
+        retry_delay = next((detail["retryDelay"] for detail in details if "retryDelay" in detail), "")  # e.g. "38s"
+        if retry_delay:
+            headers = {"retry-after": retry_delay.removesuffix("s")}
+        return ProviderError(
+            message,
+            ErrorClass.QUOTA if daily else ErrorClass.TRANSIENT,
+            status_code=exc.code,
+            retry_after=parse_retry_after(headers),
+        )
+
     async def generate(
         self,
         messages: list[LLMMessage],
@@ -222,10 +254,5 @@ class GeminiClient(BaseLLMClient):
             return self._parse_response(response)
         except ImportError:
             raise
-        except Exception as e:  # noqa: BLE001
-            logger.exception("Gemini API error")
-            return LLMResponse(
-                content=f"Error: {e}",
-                stop_reason=StopReason.ERROR,
-                model=self.model or "",
-            )
+        except Exception as e:
+            raise self._to_provider_error(e) from e

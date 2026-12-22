@@ -99,7 +99,6 @@ class StopReason(StrEnum):
     MAX_TOKENS = "max_tokens"
     TOOL_USE = "tool_use"
     STOP_SEQUENCE = "stop_sequence"
-    ERROR = "error"
 
 
 @dataclass
@@ -136,7 +135,7 @@ class BaseLLMClient(ABC):
 
     A client makes one `generate` call per request: it converts the messages and tools
     to the provider's format and parses the reply into an `LLMResponse`. The tool-call
-    loop is `marvin.loop.run_tool_loop`.
+    loop is `marvin.loop.run_tool_loop`; retries are `marvin.llm.retry.generate_with_retry`.
     """
 
     def __init__(
@@ -182,6 +181,9 @@ class BaseLLMClient(ABC):
 
         Returns:
             LLMResponse with the generated content.
+
+        Raises:
+            ProviderError: The API call failed.
         """
 
     def get_provider_name(self) -> str:

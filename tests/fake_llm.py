@@ -1,9 +1,10 @@
 # Copyright (c) 2026 MNKT
 """Scripted in-process LLM client for tool-loop tests.
 
-`FakeLLMClient` returns queued `LLMResponse`s in order and records each request it
-receives. Build the responses with `fake_text`, `fake_tool_calls`, `fake_error` and
-`fake_max_tokens`. `RecordingTool` records each call it receives.
+`FakeLLMClient` answers each request with the next queued `LLMResponse`, or raises it when it is
+an exception, and records the request. Build the replies with `fake_text`, `fake_tool_calls`,
+`fake_max_tokens` and `fake_provider_error`. `fake_retry_policy` retries without sleeping.
+`RecordingTool` records each call it receives.
 """
 
 import itertools
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from marvin.llm.base import BaseLLMClient, LLMMessage, LLMResponse, StopReason, ToolCall
+from marvin.llm.retry import ErrorClass, ProviderError, RetryPolicy
 from marvin.tools.base import BaseTool, ToolResult
 
 _call_ids = itertools.count(1)
@@ -45,11 +47,11 @@ class FakeRequest:
 
 
 class FakeLLMClient(BaseLLMClient):
-    """Returns scripted responses in order and records each request in `requests`."""
+    """Returns, or raises, scripted replies in order and records each request in `requests`."""
 
-    def __init__(self, responses: list[LLMResponse]) -> None:
+    def __init__(self, replies: list[LLMResponse | Exception]) -> None:
         super().__init__(model="fake")
-        self._responses = list(responses)
+        self._replies = list(replies)
         self.requests: list[FakeRequest] = []
 
     async def generate(
@@ -62,7 +64,7 @@ class FakeLLMClient(BaseLLMClient):
         max_tokens: int = 4096,
         stop_sequences: list[str] | None = None,
     ) -> LLMResponse:
-        """Record the request and return the next scripted response."""
+        """Record the request, then return or raise the next scripted reply."""
         self.requests.append(
             FakeRequest(
                 messages=list(messages),
@@ -72,9 +74,12 @@ class FakeLLMClient(BaseLLMClient):
                 max_tokens=max_tokens,
             )
         )
-        if not self._responses:
+        if not self._replies:
             raise AssertionError("no scripted response left")
-        return self._responses.pop(0)
+        reply = self._replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 def fake_text(content: str) -> LLMResponse:
@@ -92,9 +97,21 @@ def fake_tool_calls(*calls: ToolCall, content: str = "") -> LLMResponse:
     return LLMResponse(content=content, stop_reason=StopReason.TOOL_USE, tool_calls=list(calls))
 
 
-def fake_error(message: str) -> LLMResponse:
-    """A failed API call, in the shape each provider client returns."""
-    return LLMResponse(content=f"Error: {message}", stop_reason=StopReason.ERROR)
+def fake_provider_error(
+    error_class: ErrorClass, *, status: int | None = None, retry_after: float | None = None
+) -> ProviderError:
+    """A failed API call, as a provider client raises it."""
+    return ProviderError("scripted error", error_class, status_code=status, retry_after=retry_after)
+
+
+def fake_retry_policy(max_retries: int = 4) -> tuple[RetryPolicy, list[float]]:
+    """A policy with the default delays that records them instead of sleeping, and the list it records them in."""
+    delays: list[float] = []
+
+    async def record(delay: float) -> None:
+        delays.append(delay)
+
+    return RetryPolicy(max_retries, base_delay=2, max_delay=10, max_retry_after=60, sleep=record), delays
 
 
 def fake_max_tokens(content: str, *calls: ToolCall) -> LLMResponse:

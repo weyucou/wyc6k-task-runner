@@ -2,9 +2,11 @@
 """Ollama LLM client with tool support."""
 
 import json
-import logging
 import os
 from typing import Any
+
+import httpx
+import ollama
 
 from marvin.llm.base import (
     BaseLLMClient,
@@ -14,8 +16,7 @@ from marvin.llm.base import (
     StopReason,
     ToolCall,
 )
-
-logger = logging.getLogger(__name__)
+from marvin.llm.retry import ErrorClass, ProviderError
 
 _DEFAULT_MODEL = "llama3.2"
 _DEFAULT_BASE_URL = "http://localhost:11434"
@@ -48,12 +49,7 @@ class OllamaClient(BaseLLMClient):
     def _get_client(self) -> Any:
         """Get or create the Ollama client."""
         if self._client is None:
-            try:
-                from ollama import AsyncClient  # noqa: PLC0415
-            except ImportError as err:
-                raise ImportError("ollama package required: uv add ollama") from err
-
-            self._client = AsyncClient(host=self.base_url)
+            self._client = ollama.AsyncClient(host=self.base_url)
         return self._client
 
     def _convert_messages(self, messages: list[LLMMessage]) -> list[dict[str, Any]]:
@@ -179,6 +175,15 @@ class OllamaClient(BaseLLMClient):
             raw_response=response,
         )
 
+    def _to_provider_error(self, exc: Exception) -> ProviderError:
+        """Classify an exception from an API call."""
+        # The SDK turns a refused connection into the builtin ConnectionError.
+        if isinstance(exc, ConnectionError | httpx.TransportError):
+            return ProviderError(repr(exc), ErrorClass.TRANSIENT)
+        if isinstance(exc, ollama.ResponseError):  # has no headers
+            return ProviderError.from_response(exc.status_code, str(exc.error), {})
+        return ProviderError(repr(exc), ErrorClass.FATAL)
+
     async def generate(
         self,
         messages: list[LLMMessage],
@@ -222,10 +227,5 @@ class OllamaClient(BaseLLMClient):
             return self._parse_response(response)
         except ImportError:
             raise
-        except Exception as e:  # noqa: BLE001
-            logger.exception("Ollama API error")
-            return LLMResponse(
-                content=f"Error: {e}",
-                stop_reason=StopReason.ERROR,
-                model=self.model or "",
-            )
+        except Exception as e:
+            raise self._to_provider_error(e) from e

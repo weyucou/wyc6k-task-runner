@@ -13,11 +13,12 @@ import pytest
 import entrypoint
 from marvin.context import CustomerContextBundle, MemoryEntry
 from marvin.llm.base import LLMMessage, LLMResponse
+from marvin.llm.retry import ErrorClass
 from marvin.loop import MAX_CONTINUATIONS, FailureReason, LoopResult, RunOutcome, run_tool_loop
 from marvin.models import TaskEnvelope
 from marvin.tools import ToolRegistry
 from marvin.workspace import Workspace, WorkspaceError
-from tests.fake_llm import FakeLLMClient, fake_error, fake_max_tokens, fake_text
+from tests.fake_llm import FakeLLMClient, fake_max_tokens, fake_provider_error, fake_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -91,16 +92,16 @@ def _succeeded(text: str = "reply") -> LoopResult:
     return LoopResult(fake_text(text), text, [], RunOutcome.SUCCEEDED)
 
 
-def _run_loop(*responses: LLMResponse, max_iterations: int = 10) -> LoopResult:
-    """Run the tool loop on scripted responses, for the result `AgentRunner.chat` would return."""
-    client = FakeLLMClient(list(responses))
+def _run_loop(*replies: LLMResponse | Exception, max_iterations: int = 10) -> LoopResult:
+    """Run the tool loop on scripted replies, for the result `AgentRunner.chat` would return."""
+    client = FakeLLMClient(list(replies))
     messages = [LLMMessage.user("Do the task.")]
     return asyncio.run(run_tool_loop(client, messages, None, ToolRegistry(), max_iterations=max_iterations))
 
 
-# The scripted responses, and the max_iterations, that end a run with each FailureReason.
+# The scripted replies, and the max_iterations, that end a run with each FailureReason.
 FAILED_RUNS = [
-    pytest.param([fake_error("invalid x-api-key")], 10, FailureReason.LLM_ERROR, id="llm_error"),
+    pytest.param([fake_provider_error(ErrorClass.FATAL)], 10, FailureReason.LLM_ERROR, id="llm_error"),
     pytest.param([fake_text("Half done.")], 0, FailureReason.STEP_LIMIT, id="step_limit"),
     pytest.param(
         [fake_max_tokens("Part. ")] * (MAX_CONTINUATIONS + 1), 10, FailureReason.OUTPUT_LIMIT, id="output_limit"
@@ -378,11 +379,11 @@ class TestMainRunOutcome:
             None,
         )
 
-    @pytest.mark.parametrize(("responses", "max_iterations", "reason"), FAILED_RUNS)
+    @pytest.mark.parametrize(("replies", "max_iterations", "reason"), FAILED_RUNS)
     def test_failed_run_exits_1_and_writes_the_outcome(
-        self, monkeypatch, capsys, responses, max_iterations, reason
+        self, monkeypatch, capsys, replies, max_iterations, reason
     ) -> None:
-        result = _run_loop(*responses, max_iterations=max_iterations)
+        result = _run_loop(*replies, max_iterations=max_iterations)
         assert result.reason is reason
 
         exit_code, mock_svc = self._run(monkeypatch, {"return_value": result})
@@ -390,7 +391,7 @@ class TestMainRunOutcome:
         assert exit_code == 1
         entry: MemoryEntry = mock_svc.push_memory.call_args.args[1]
         assert entry.content.startswith(f"## task-001\n\nOutcome: failed ({reason})\n")
-        assert "Error:" not in entry.content
+        assert "scripted error" not in entry.content
         final = _log_lines(capsys)[-1]
         assert (final["event"], final["level"], final["exit_code"], final["outcome"], final["reason"]) == (
             "Task complete",
@@ -400,19 +401,24 @@ class TestMainRunOutcome:
             reason,
         )
 
-    def test_llm_error_detail_is_logged_and_kept_out_of_memory(self, monkeypatch, capsys) -> None:
-        exit_code, mock_svc = self._run(monkeypatch, {"return_value": _run_loop(fake_error("invalid x-api-key"))})
+    def test_llm_error_is_logged_with_its_class_and_kept_out_of_memory(self, monkeypatch, capsys) -> None:
+        result = _run_loop(fake_provider_error(ErrorClass.QUOTA))
+
+        exit_code, mock_svc = self._run(monkeypatch, {"return_value": result})
 
         assert exit_code == 1
         entry: MemoryEntry = mock_svc.push_memory.call_args.args[1]
         assert entry.content == "## task-001\n\nOutcome: failed (llm_error)\n"
-        [failed] = [line for line in _log_lines(capsys) if line["event"] == "Agent run failed"]
+        lines = {line["event"]: line for line in _log_lines(capsys)}
+        failed = lines["Agent run failed"]
         assert (failed["level"], failed["outcome"], failed["reason"], failed["detail"]) == (
             "error",
             "failed",
             "llm_error",
-            "Error: invalid x-api-key",
+            "quota: scripted error (after 1 attempt)",
         )
+        assert (failed["error_class"], failed["attempts"]) == ("quota", 1)
+        assert lines["Task complete"]["error_class"] == "quota"
 
     def test_partial_output_is_written_after_the_outcome(self, monkeypatch) -> None:
         result = _run_loop(fake_text("Half done."), max_iterations=0)
@@ -426,7 +432,7 @@ class TestMainRunOutcome:
     def test_memory_write_failure_on_a_failed_run_still_exits_1(self, monkeypatch) -> None:
         exit_code, _ = self._run(
             monkeypatch,
-            {"return_value": _run_loop(fake_error("overloaded"))},
+            {"return_value": _run_loop(fake_provider_error(ErrorClass.FATAL))},
             push_memory_error=Exception("S3 write failed"),
         )
 
