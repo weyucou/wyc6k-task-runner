@@ -105,6 +105,10 @@ class TestAgentConfigGetAllowedTools:
         assert "exec" in allowed
         assert "send_email" not in allowed
 
+    def test_coding_profile_allows_the_search_tools(self) -> None:
+        agent = AgentConfig(name="a", tool_profile=ToolProfile.CODING)
+        assert agent.get_allowed_tools(["grep", "glob", "send_email"]) == ["grep", "glob"]
+
     def test_messaging_profile_filters(self) -> None:
         agent = AgentConfig(name="a", tool_profile=ToolProfile.MESSAGING)
         available = ["send_email", "slack_message", "read", "exec"]

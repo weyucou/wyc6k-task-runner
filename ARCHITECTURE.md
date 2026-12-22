@@ -215,7 +215,7 @@ A tool reports failure with `ToolResult.from_error(message, output=partial_outpu
 | Profile | Tools |
 |---------|-------|
 | `MINIMAL` | None: LLM response only |
-| `CODING` | File I/O, shell, web fetch/search, sub-agent sessions, image analysis, memory, GitHub issues and PRs, `askcc_run`. Not `browser`, `calculator` or `get_datetime` |
+| `CODING` | File I/O, file search (`grep`, `glob`), shell, web fetch/search, sub-agent sessions, image analysis, memory, GitHub issues and PRs, `askcc_run`. Not `browser`, `calculator` or `get_datetime` |
 | `MESSAGING` | None: it matches name prefixes (`send`, `slack`, …) that no registered tool has |
 | `FULL` | All registered tools (the default) |
 

@@ -36,10 +36,11 @@ FROM python:3.14-slim
 # CLI tools the agent shells out to via marvin/tools/coding.py:
 #   - gh   — GitHub operations
 #   - git  — repository operations
+#   - rg   — ripgrep, for the grep and glob tools
 # (aws, terraform are not bundled here; add if/when the agent's invocation
 #  pattern requires them.)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl gnupg git \
+      ca-certificates curl gnupg git ripgrep \
   && install -d -m 0755 /etc/apt/keyrings \
   && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null \
