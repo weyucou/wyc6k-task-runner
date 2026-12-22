@@ -6,6 +6,11 @@ MAX_S3_KEY_LENGTH = 1024
 SEP_AND_PREFIX_LENGTH = 5
 MAX_STORAGE_PATH_LENGTH = SEP_AND_PREFIX_LENGTH + MAX_S3_BUCKET_LENGTH + MAX_S3_KEY_LENGTH
 
+# LLM calls a run may make before the step-limit hand-off turn: TaskEnvelope.max_tool_iterations' default.
+DEFAULT_MAX_TOOL_ITERATIONS = 10
+# The spec's upper bound on max_tool_iterations (wyc6k-spec ADR-009).
+MAX_TOOL_ITERATIONS_LIMIT = 200
+
 
 class IntegerEnumWithChoices(int, Enum):
     @classmethod

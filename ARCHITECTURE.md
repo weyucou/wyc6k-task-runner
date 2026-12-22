@@ -184,7 +184,7 @@ contract; it must never move into `marvin/`.
 - **Task**: `repository` (`owner/name`), `issue_url` (an issue or PR in `repository`) and `action` (`develop` | `review`). `task_prompt()` builds the agent's task from them, then appends the optional `user_message`. Its `working_directory` and `work_branch` arguments add those lines to the environment block; `entrypoint.py` passes both, `marvin/worker.py` neither.
 - **`agent` block** (`AgentSpec`): `provider`, `model_name` and `tool_profile` (lowercase) are required; `max_tokens`, `tools_allow` and `tools_deny` are optional. `agent_config(api_key)` builds the runner's `AgentConfig` from it. `provider: bedrock` parses, but has no client until [#80](https://github.com/weyucou/wyc6k-task-runner/issues/80).
 - **No secrets on the wire**: `agent.api_key` is rejected. `CredentialResolver.resolve()` returns the key from `anthropic_api_key_secret_id` or `ANTHROPIC_API_KEY`. Endpoints such as `base_url` come from the runner environment (`OPENAI_BASE_URL` for `vllm`).
-- **Parse errors** name the field in the pydantic `loc`: an unknown `schema_version`, a missing `repository`, a `repository` name of `.` or `..`, an `issue_url` outside `repository`. `entrypoint.py` exits `2`. Unknown fields are ignored.
+- **Parse errors** name the field in the pydantic `loc`: an unknown `schema_version`, a missing `repository`, a `repository` name of `.` or `..`, an `issue_url` outside `repository`, a `max_tool_iterations` outside `1..200`. `entrypoint.py` exits `2`. Unknown fields are ignored.
 - **Runner-internal**: `session_id` (defaults to `task_id`), `conversation_history` and `enable_tools`.
 
 ## TaskEnvelope flow
@@ -209,7 +209,7 @@ SQS → poll_once() → TaskEnvelope.model_validate_json()
 
 - Returns a `LoopResult`: `outcome` (`succeeded` | `failed`), `reason` (`llm_error` | `step_limit` | `output_limit`), the output `text` and the history
 - An error response from the provider client fails the run (`llm_error`); its message goes to the log, never to memory
-- Up to 10 iterations per task. At the cap, the loop makes one final call without tools, and the run fails (`step_limit`)
+- Step limit: the envelope's `max_tool_iterations`, `1..200` (default 10; `DEFAULT_MAX_TOOL_ITERATIONS` and `MAX_TOOL_ITERATIONS_LIMIT` in `marvin/definitions.py`). A value outside the bound fails the parse naming the field, and `entrypoint.py` exits `2`. The value does not reach the loop until [#85](https://github.com/weyucou/wyc6k-task-runner/issues/85), so every run uses the default. At the cap, the loop makes one final call without tools, and the run fails (`step_limit`)
 - A reply cut off at `max_tokens` gets another turn: its tool calls are skipped and the model is asked to reissue them, or it is asked to continue its text. `MAX_CONTINUATIONS` (3) such replies in a row get another turn; the next one fails the run (`output_limit`)
 - Sends only the agent's allowed tools; `ToolPolicy` rejects calls to any other ([Tool System → Enforcement](#enforcement))
 - Rate limiting between LLM calls
