@@ -135,7 +135,7 @@ aws ecr describe-images --repository-name weyucou/agent-worker --region ${AWS_RE
 
 Automated build + push (GHA workflow):
 
-The workflow at `.github/workflows/build-image.yml` performs the same five steps on push to `main` using the OIDC IAM role configured via repository variables `AWS_REGION` and `ECR_PUSH_ROLE_ARN`. Until those repo variables are set the workflow will fail at step 3 (`configure-aws-credentials`) — until then, use the manual procedure above.
+The workflow at `.github/workflows/build-image.yml` performs the same five steps on push to `main` using the OIDC IAM role configured via repository variables `AWS_REGION` and `ECR_PUSH_ROLE_ARN`. Until those repo variables are set the workflow will fail at step 3 (`configure-aws-credentials`) — until then, use the manual procedure above. On a pull request it runs only step 1, the build, with no push and no AWS credentials.
 
 ## End-to-end pipeline tests
 
@@ -226,7 +226,7 @@ A tool reports failure with `ToolResult.from_error(message, output=partial_outpu
 | Profile | Tools |
 |---------|-------|
 | `MINIMAL` | None: LLM response only |
-| `CODING` | File I/O, shell, web fetch/search, sub-agent sessions, image analysis, memory, GitHub issues and PRs, `askcc_run`. Not `browser`, `calculator` or `get_datetime` |
+| `CODING` | File I/O, file search (`grep`, `glob`), shell, web fetch/search, sub-agent sessions, image analysis, memory, GitHub issues and PRs, `askcc_run`. Not `browser`, `calculator` or `get_datetime` |
 | `MESSAGING` | None: it matches name prefixes (`send`, `slack`, …) that no registered tool has |
 | `FULL` | All registered tools (the default) |
 
