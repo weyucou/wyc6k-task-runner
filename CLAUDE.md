@@ -19,11 +19,12 @@ wyc6k-task-runner is the agent execution layer of the WYC6k multi-tenant agent h
 | `marvin/launchers/consumer.py` | Launcher SQS loop: validate, launch, delete the message only on success; visibility heartbeat |
 | `Dockerfile.launcher` | Launcher image for the `local-runner` compose profile (CI builds only `Dockerfile`) |
 | `marvin/runner.py` | `AgentRunner` — builds the LLM client, registers tools, sends only the agent's allowed tools, runs the tool-call loop (`run_tool_loop`) with `ToolPolicy` |
-| `marvin/loop.py` | `run_tool_loop()` — the one tool-call loop; calls the provider client's single-call `generate()` each turn; a `before_tool_call` hook can reject a call; returns a `LoopResult` (`RunOutcome`, `FailureReason`) |
+| `marvin/loop.py` | `run_tool_loop()` — the one tool-call loop; calls the provider client's single-call `generate()` each turn, through `generate_with_retry()`; a `before_tool_call` hook can reject a call; returns a `LoopResult` (`RunOutcome`, `FailureReason`, `ErrorClass`) |
 | `marvin/context.py` | `ContextBundleService` — `pull()` reads customer context from S3; `push_memory()` writes daily memory entries |
 | `marvin/workspace.py` | `clone()` — clones the envelope's `repository` into a new run dir under `WORKSPACE_ROOT`, with the `gh auth git-credential` helper and the token user's git identity in `.git/config`. `checkout_branch()` — develop: the `branch_name()` work branch, reused when `origin` has it; review: the PR head (`gh pr checkout`), an `/issues/<n>` URL needing exactly one open closing PR. `entrypoint.py` runs the agent in the clone. Every git/gh call goes through `_run()` |
 | `marvin/llm/factory.py` | `create_llm_client()`, `create_client_from_agent_config()` |
 | `marvin/llm/` | LLM client implementations: Anthropic, Gemini, Ollama, OpenAI/vLLM |
+| `marvin/llm/retry.py` | `ProviderError` — a failed API call as a client raises it, with its `ErrorClass` (`transient`, `quota`, `context_overflow`, `fatal`). `generate_with_retry()` — the one retry policy (`RetryPolicy`): retries `transient` only, honours `retry-after` up to a cap |
 | `marvin/rate_limiter.py` | Thread-safe sliding-window rate limiter, keyed by agent name (`str`) |
 | `marvin/tools/registry.py` | `ToolRegistry` — maps tool names to `BaseTool` instances; serialises for each provider |
 | `marvin/tools/builtin.py` | Built-in tools (`DateTimeTool`, `MemorySearchTool`); `MemorySearchTool` is a no-op in stateless mode |
@@ -33,7 +34,7 @@ wyc6k-task-runner is the agent execution layer of the WYC6k multi-tenant agent h
 | `marvin/definitions.py` | S3 path length constants and enum base classes |
 | `marvin/functions.py` | `get_s3_client()` (respects `S3_ENDPOINT_URL`), `uuidv7()` |
 | `tests/` | pytest tests (no Django test runner) |
-| `tests/fake_llm.py` | `FakeLLMClient` — scripted LLM for loop tests (`fake_text`, `fake_tool_calls`, `fake_error`, `fake_max_tokens`); records each request. `RecordingTool` records each tool call |
+| `tests/fake_llm.py` | `FakeLLMClient` — scripted LLM for loop tests (`fake_text`, `fake_tool_calls`, `fake_max_tokens`, `fake_provider_error`); records each request. `fake_retry_policy()` retries without sleeping. `RecordingTool` records each tool call |
 | `tests/conftest.py` | `fake_remote` — serves `https://github.com/<owner>/<name>.git` from local bare repos (`FakeRemote.add()`, `add_branch()`) through `GIT_CONFIG_*` `insteadOf`, with git kept off the developer's gitconfig and `WORKSPACE_ROOT` under `tmp_path` |
 | `tests/fixtures/envelopes/` | The spec's example v1 envelopes (verbatim) and the sender's pre-contract shape, which must fail |
 | `tests/integration/` | End-to-end pipeline tests (SQS → agent → GitHub → S3 memory) on moto; `control_plane.py` holds the routing stand-in that belongs to `wyc6k-task-manager` |
@@ -72,6 +73,10 @@ Key environment variables:
 | `DOCKER_NETWORK` | — | `docker run --network` (compose: `wade_default`) |
 | `ECS_CLUSTER`, `ECS_TASK_DEFINITION`, `ECS_SUBNETS`, `ECS_SECURITY_GROUPS` | — | Required for the `ecs` backend |
 | `WORKSPACE_ROOT` | `/workspace` | Root of the per-run clones (`marvin/workspace.py`) |
+| `LLM_MAX_RETRIES` | `4` | Retries per LLM call on a transient error |
+| `LLM_RETRY_BASE_DELAY_SECONDS` | `2` | Delay before the first retry; doubles with each retry |
+| `LLM_RETRY_MAX_DELAY_SECONDS` | `10` | Cap on that delay |
+| `LLM_RETRY_AFTER_MAX_SECONDS` | `60` | Longest server-requested delay (`retry-after`) to wait for; a longer one fails the call |
 
 Full launcher settings: README → Launcher settings.
 
@@ -81,6 +86,7 @@ Full launcher settings: README → Launcher settings.
 - `RateLimiterRegistry` uses `str` keys (agent names), not `int` (DB IDs).
 - Do not store state between task executions — the worker is stateless by design; each task gets a fresh context bundle from S3.
 - Do not add a tool-call loop to a provider client — `marvin/loop.py` owns it; clients implement single-call `generate()` only.
+- Do not retry inside a provider client or enable SDK retries — `marvin/llm/retry.py` owns retries; clients raise a failed call as a `ProviderError`.
 - Do not open a model-supplied URL with `urlopen` — use `safe_urlopen` (`marvin/tools/urls.py`).
 - Do not put the GitHub token in a URL, argv or git config — the harness's git/gh calls go through `workspace._run()`, which passes it as `GH_TOKEN` for the `gh auth git-credential` helper.
 - Do not change the `entrypoint.py` contract (`TASK_ENVELOPE_JSON` in; exit `0` = the run succeeded, `1` = the run failed (`llm_error`/`step_limit`/`output_limit`/exception), `2` = setup failure) without updating `marvin/launchers/` — the launcher deletes SQS messages on exit `0` only.
