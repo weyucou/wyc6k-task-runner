@@ -30,7 +30,7 @@ wyc6k-task-runner is the agent execution layer of the WYC6k multi-tenant agent h
 | `marvin/tools/coding.py` | File I/O, search (ripgrep: `grep`, `glob`), shell exec, web fetch/search, browser, sub-agent session tools |
 | `marvin/tools/policy.py` | `ToolPolicy` — `AgentRunner`'s `before_tool_call` hook: rejects calls outside the agent's allowed tools, logs auto-approved `require_approval` calls |
 | `marvin/tools/urls.py` | `check_url()`, `safe_urlopen()` — http(s) only; refuses loopback, link-local and metadata addresses, on each redirect too |
-| `marvin/definitions.py` | S3 path length constants and enum base classes |
+| `marvin/definitions.py` | S3 path length constants, `DEFAULT_MAX_TOOL_ITERATIONS` (10) and `MAX_TOOL_ITERATIONS_LIMIT` (200; the spec's bound is `1..200`), enum base classes |
 | `marvin/functions.py` | `get_s3_client()` (respects `S3_ENDPOINT_URL`), `uuidv7()` |
 | `tests/` | pytest tests (no Django test runner) |
 | `tests/fake_llm.py` | `FakeLLMClient` — scripted LLM for loop tests (`fake_text`, `fake_tool_calls`, `fake_error`, `fake_max_tokens`); records each request. `RecordingTool` records each tool call |
