@@ -32,10 +32,11 @@ FROM python:3.14-slim
 #   - gh    — github_issue, github_pr
 #   - git   — repository operations (exec)
 #   - patch — apply_patch
+#   - rg    — ripgrep, for grep and glob
 # (aws, terraform are not bundled here; add if/when the agent's invocation
 #  pattern requires them.)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl gnupg git patch \
+      ca-certificates curl gnupg git patch ripgrep \
   && install -d -m 0755 /etc/apt/keyrings \
   && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null \

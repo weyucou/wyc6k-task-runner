@@ -100,9 +100,10 @@ aws --endpoint-url http://localhost:4566 sqs create-queue --queue-name tasks
 aws --endpoint-url http://localhost:4566 s3 mb s3://local-context
 echo "# Local customer" | aws --endpoint-url http://localhost:4566 s3 cp - s3://local-context/customers/cust-001/CLAUDE.md
 
-# Enqueue a test envelope (v1 contract). The agent runs in a clone of `repository`, so name one
-# GITHUB_TOKEN can read; the issue only appears in the prompt here
-export REPOSITORY=your-org/your-repo
+# Enqueue a test envelope (v1 contract). The agent runs in a clone of `repository`, on a work branch
+# named after the issue's title, so name a repository GITHUB_TOKEN can read and one of its issues.
+# The tools are off, so nothing is pushed
+export REPOSITORY=your-org/your-repo ISSUE=1
 cat > envelope.json <<EOF
 {
   "schema_version": 1,
@@ -110,8 +111,8 @@ cat > envelope.json <<EOF
   "customer_id": "cust-001",
   "task_source_id": 1,
   "repository": "$REPOSITORY",
-  "issue_url": "https://github.com/$REPOSITORY/issues/1",
-  "action": "review",
+  "issue_url": "https://github.com/$REPOSITORY/issues/$ISSUE",
+  "action": "develop",
   "agent": {"provider": "anthropic", "model_name": "claude-sonnet-5-5", "tool_profile": "minimal"},
   "context_s3_prefix": "s3://local-context/customers/cust-001/projects/demo/",
   "user_message": "Reply with one short sentence.",
@@ -183,6 +184,7 @@ The docker backend always forwards `TASK_ENVELOPE_JSON` and `CUSTOMER_ID`, plus 
 - [uv](https://docs.astral.sh/uv/) package manager
 - Docker Engine with the compose plugin (LocalStack, local Docker run)
 - AWS CLI v2 (local Docker run)
+- ripgrep (`rg`): the `grep` and `glob` tools and their tests
 
 Install commands for Ubuntu: [Setup and run on Ubuntu Linux](#setup-and-run-on-ubuntu-linux).
 
@@ -210,11 +212,15 @@ All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered vi
 | `WriteTool` | `write` | Yes | Write/overwrite a file |
 | `EditTool` | `edit` | Yes | Targeted unique-string replacement in a file |
 | `ApplyPatchTool` | `apply_patch` | Yes | Apply a unified diff via the `patch` CLI (`patch -p1` in the working directory) |
+| `GrepTool` | `grep` | No | Search file contents by regular expression via ripgrep; `path:line: text` per match |
+| `GlobTool` | `glob` | No | Find files by glob pattern via ripgrep |
 | `ExecTool` | `exec` | Yes | Run shell commands (includes `gh` CLI for GitHub) |
 | `ProcessTool` | `process` | Yes | Manage long-running background shell sessions |
 | `WebFetchTool` | `web_fetch` | No | Fetch URL content as plain text |
 | `GitHubIssueTool` | `github_issue` | No | View, comment on, label or close an issue via `gh` |
 | `GitHubPRTool` | `github_pr` | No | Create, view or update a pull request via `gh` |
+
+`grep` and `glob` run `rg` with a 30 s timeout and return up to `limit` results (default 100), noting when they cut the list; `grep` cuts lines at 500 characters. Both skip `.git` and whatever `.gitignore` excludes, even when `include` or the glob names it; hidden files are included.
 
 ### Tool Profiles
 
@@ -223,7 +229,7 @@ An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, min
 | Profile | Tools |
 |---------|-------|
 | `minimal` | None |
-| `coding` | `apply_patch`, `browser_fetch`, `edit`, `exec`, `github_issue`, `github_pr`, `memory_retrieve`, `memory_search`, `memory_store`, `process`, `read`, `web_fetch`, `web_search`, `write` |
+| `coding` | `apply_patch`, `browser_fetch`, `edit`, `exec`, `github_issue`, `github_pr`, `glob`, `grep`, `memory_retrieve`, `memory_search`, `memory_store`, `process`, `read`, `web_fetch`, `web_search`, `write` |
 | `messaging` | None. It matches names starting with `send`, `message`, `notify`, `email`, `slack` or `telegram`; no registered tool has one |
 | `full` (default) | All registered tools |
 
@@ -240,7 +246,7 @@ An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, min
 Not enforced:
 
 - `exec` and `process` run any command as root (the agent-worker image sets no `USER`), with the worker's full environment, including `GITHUB_TOKEN` and AWS credentials. They reach any address, metadata endpoints included.
-- No path restriction: file tools read and write any path the process can.
+- No path restriction: file tools read and write, and `grep` and `glob` search, any path the process can.
 - DNS rebinding: the URL check resolves the host, then the HTTP client resolves it again to connect.
 - Tool output is not redacted.
 
@@ -252,7 +258,7 @@ Not enforced:
 | `SQS_WAIT_TIME_SECONDS` | worker | Long-poll wait per receive call (default `20`) |
 | `ZAATAR_SEARCH_API_URL` | `web_search` | Base URL of a deployed [zaatar-search-api](https://github.com/monkut/zaatar-search-api) instance (e.g. `http://localhost:5000`) |
 | `GITHUB_TOKEN` | `github_issue`, `github_pr` | Used when the envelope has no `github_token_secret_id` |
-| `ANTHROPIC_API_KEY` | `anthropic` provider | Used when the envelope has no `anthropic_api_key_secret_id`; ignored for other providers, which keep `agent.api_key` |
+| `ANTHROPIC_API_KEY` | `anthropic` provider | Used when the envelope has no `anthropic_api_key_secret_id`; ignored for other providers, whose SDKs read their own environment variables |
 | `MEMORY_RECENT_ENTRIES` | context | Newest memory files read from S3 per task (default `7`) |
 | `MEMORY_CONTEXT_MAX_CHARS` | context | Character budget for `MEMORY.md` plus the recent memory entries in the system prompt (default `20000`) |
 
@@ -265,11 +271,12 @@ The agent-worker image (`Dockerfile`) installs the CLIs the tools shell out to:
 | `patch` | `apply_patch` |
 | `gh` | `github_issue`, `github_pr` |
 | `git` | `exec` (repository operations) |
+| ripgrep (`rg`) | `grep`, `glob`; locally `sudo apt install ripgrep` |
 
 Smoke check after building the image:
 
 ```bash
-docker run --rm --entrypoint sh weyucou/agent-worker:local -c 'patch --version && gh --version && git --version'
+docker run --rm --entrypoint sh weyucou/agent-worker:local -c 'patch --version && gh --version && git --version && rg --version'
 ```
 
 ## Development
@@ -288,7 +295,7 @@ the daily memory file written back to S3. AWS is served in-process by
 LocalStack container or network access is required. The two external
 boundaries are stubbed: the model, behind an OpenAI-compatible endpoint the real
 client talks to, and GitHub, behind a recording `gh` stand-in on `PATH` plus a
-local bare repository for the runtime's clone.
+local bare repository for the runtime's clone and branch steps.
 
 ### Run Linter
 

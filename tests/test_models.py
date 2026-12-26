@@ -109,6 +109,10 @@ class TestAgentConfigGetAllowedTools:
         agent = AgentConfig(name="a", tool_profile=ToolProfile.CODING)
         assert agent.get_allowed_tools(["sessions_spawn", "sessions_send", "image", "browser", "askcc_run"]) == []
 
+    def test_coding_profile_allows_the_search_tools(self) -> None:
+        agent = AgentConfig(name="a", tool_profile=ToolProfile.CODING)
+        assert agent.get_allowed_tools(["grep", "glob", "send_email"]) == ["grep", "glob"]
+
     def test_messaging_profile_filters(self) -> None:
         agent = AgentConfig(name="a", tool_profile=ToolProfile.MESSAGING)
         available = ["send_email", "slack_message", "read", "exec"]
@@ -334,3 +338,30 @@ class TestTaskEnvelopeTaskPrompt:
         assert extended.startswith(base)
         assert extended.endswith("Keep the diff small.")
         assert "Additional instructions" not in base
+
+    def test_unchanged_without_arguments(self) -> None:
+        # Pinned: marvin/worker.py builds its prompt this way.
+        assert TaskEnvelope.model_validate(_envelope_dict()).task_prompt() == (
+            f"Repository: {REPOSITORY}\n"
+            f"Issue: {ISSUE_URL}\n"
+            "Action: develop\n"
+            "\n"
+            "Implement the issue and open a pull request for it."
+        )
+
+    def test_environment_block_in_spec_order(self) -> None:
+        # wyc6k-spec docs/architecture.md §Workspace and delivery, step 6.
+        envelope = TaskEnvelope.model_validate(_envelope_dict(user_message="Keep the diff small."))
+        prompt = envelope.task_prompt(working_directory="/workspace/tmp1/billing-api", work_branch="feature/42-csv")
+        assert prompt == (
+            "Working directory: /workspace/tmp1/billing-api\n"
+            f"Repository: {REPOSITORY}\n"
+            f"Issue: {ISSUE_URL}\n"
+            "Work branch: feature/42-csv\n"
+            "Action: develop\n"
+            "\n"
+            "Implement the issue and open a pull request for it.\n"
+            "\n"
+            "Additional instructions:\n"
+            "Keep the diff small."
+        )

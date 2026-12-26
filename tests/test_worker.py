@@ -19,6 +19,7 @@ from marvin.context import CustomerContextBundle, MemoryEntry
 from marvin.llm.base import LLMMessage
 from marvin.loop import FailureReason, LoopResult, RunOutcome
 from marvin.models import TaskEnvelope
+from marvin.workspace import Workspace
 from tests.fake_llm import FakeLLMClient, fake_error, fake_text
 
 if TYPE_CHECKING:
@@ -214,12 +215,13 @@ class TestProcessEnvelopeSystemPrompt:
         for text in ("Customer rules.", "Deploy SOP.", "Project goals.", "Memory index.", "Previous run."):
             assert text in prompt
 
-    def test_matches_the_entrypoint_system_prompt(self) -> None:
+    def test_matches_the_entrypoint_system_prompt(self, tmp_path) -> None:
         envelope, bundle = TaskEnvelope.model_validate(_make_envelope_dict()), _context_bundle()
         with patch("marvin.worker.ContextBundleService") as service_cls:
             service_cls.return_value.pull.return_value = bundle
             worker_prompt = _system_prompt_sent(worker.process_envelope(envelope, None))
-        assert worker_prompt == _system_prompt_sent(entrypoint._run_agent(envelope, None, bundle))
+        workspace = Workspace(path=tmp_path, repository=envelope.repository, login="sandbox-bot")
+        assert worker_prompt == _system_prompt_sent(entrypoint._run_agent(envelope, None, bundle, workspace))
 
 
 class TestMain:

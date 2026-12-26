@@ -38,6 +38,8 @@ CODING_TOOLS = {
     "exec",
     "github_issue",
     "github_pr",
+    "glob",
+    "grep",
     "memory_retrieve",
     "memory_search",
     "memory_store",

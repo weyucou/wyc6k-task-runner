@@ -138,5 +138,3 @@ class TestToolsRefuseBlockedUrls:
 
         assert result.status == ToolStatus.ERROR
         assert "Only http and https URLs" in (result.error or "")
-
-
