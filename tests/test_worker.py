@@ -13,10 +13,11 @@ import pytest
 from moto import mock_aws
 
 from marvin import worker
-from marvin.llm.base import LLMMessage
+from marvin.context import CustomerContextBundle
+from marvin.llm.base import LLMMessage, ToolChoice
 from marvin.loop import FailureReason, LoopResult, RunOutcome
 from marvin.models import TaskEnvelope
-from tests.fake_llm import fake_error, fake_text
+from tests.fake_llm import FakeLLMClient, fake_error, fake_text, fake_tool_call, fake_tool_calls
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -167,6 +168,24 @@ class TestProcessEnvelope:
             result = asyncio.run(worker.process_envelope(envelope, None))
         assert (result["response"], result["outcome"], result["reason"]) == ("", "failed", "llm_error")
         assert result["history"] == [task.to_dict()]
+
+    def test_envelope_step_limit_ends_the_run_with_the_hand_off(self) -> None:
+        # The real AgentRunner and loop, on a scripted client: one call, then the hand-off turn.
+        envelope = TaskEnvelope.model_validate(_make_envelope_dict(max_tool_iterations=1))
+        client = FakeLLMClient(
+            [fake_tool_calls(fake_tool_call("memory_search", {"query": "issue 42"})), fake_text("Hand-off.")]
+        )
+        context = CustomerContextBundle(
+            customer_id="cust-001", claude_md="", sops={}, project_goals="", memory_index="", daily_memories=[]
+        )
+        with (
+            patch("marvin.worker.ContextBundleService") as mock_svc_cls,
+            patch("marvin.runner.create_client_from_agent_config", return_value=client),
+        ):
+            mock_svc_cls.return_value.pull.return_value = context
+            result = asyncio.run(worker.process_envelope(envelope, None))
+        assert (result["response"], result["outcome"], result["reason"]) == ("Hand-off.", "failed", "step_limit")
+        assert [request.tool_choice for request in client.requests] == [ToolChoice.AUTO, ToolChoice.NONE]
 
     def test_background_processes_stopped_when_the_run_raises(self) -> None:
         envelope = TaskEnvelope.model_validate(_make_envelope_dict())

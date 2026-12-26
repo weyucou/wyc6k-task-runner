@@ -102,6 +102,13 @@ class StopReason(StrEnum):
     ERROR = "error"
 
 
+class ToolChoice(StrEnum):
+    """Whether the model may call the tools sent with a request."""
+
+    AUTO = "auto"  # the model decides
+    NONE = "none"  # the model must reply in text
+
+
 @dataclass
 class LLMResponse:
     """Response from an LLM provider."""
@@ -166,6 +173,7 @@ class BaseLLMClient(ABC):
         *,
         system_prompt: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice = ToolChoice.AUTO,
         temperature: float = 0.7,
         max_tokens: int = 4096,
         stop_sequences: list[str] | None = None,
@@ -176,6 +184,8 @@ class BaseLLMClient(ABC):
             messages: Conversation messages.
             system_prompt: Optional system prompt.
             tools: Optional list of tool definitions.
+            tool_choice: Whether the model may call `tools`; ignored without them. For `NONE`, a
+                client whose provider cannot forbid calls (Ollama) sends no tools.
             temperature: Sampling temperature.
             max_tokens: Maximum tokens to generate.
             stop_sequences: Optional stop sequences.

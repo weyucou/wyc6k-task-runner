@@ -13,6 +13,7 @@ from marvin.llm.base import (
     MessageRole,
     StopReason,
     ToolCall,
+    ToolChoice,
 )
 
 logger = logging.getLogger(__name__)
@@ -185,6 +186,7 @@ class OllamaClient(BaseLLMClient):
         *,
         system_prompt: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice = ToolChoice.AUTO,
         temperature: float = 0.7,
         max_tokens: int = 4096,
         stop_sequences: list[str] | None = None,
@@ -214,7 +216,8 @@ class OllamaClient(BaseLLMClient):
             "options": options,
         }
 
-        if tools:
+        # Ollama has no tool choice: a request that forbids tool calls is sent without the tools.
+        if tools and tool_choice != ToolChoice.NONE:
             request_kwargs["tools"] = self._convert_tools(tools)
 
         try:

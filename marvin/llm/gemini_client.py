@@ -12,6 +12,7 @@ from marvin.llm.base import (
     MessageRole,
     StopReason,
     ToolCall,
+    ToolChoice,
 )
 
 logger = logging.getLogger(__name__)
@@ -185,6 +186,7 @@ class GeminiClient(BaseLLMClient):
         *,
         system_prompt: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice = ToolChoice.AUTO,
         temperature: float = 0.7,
         max_tokens: int = 4096,
         stop_sequences: list[str] | None = None,
@@ -206,6 +208,8 @@ class GeminiClient(BaseLLMClient):
 
         if tools:
             config["tools"] = self._convert_tools(tools)
+            if tool_choice == ToolChoice.NONE:  # the function calling mode defaults to auto
+                config["tool_config"] = {"function_calling_config": {"mode": "NONE"}}
 
         # Convert messages
         contents = self._convert_messages(messages)

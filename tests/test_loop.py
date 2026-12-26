@@ -1,16 +1,19 @@
 # Copyright (c) 2026 MNKT
 """Tests for the shared tool-call loop, driven by the scripted FakeLLMClient."""
 
+import logging
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
 
-from marvin.llm.base import LLMMessage, MessageRole, ToolCall
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
+from marvin.llm.base import LLMMessage, MessageRole, ToolCall, ToolChoice
 from marvin.loop import (
     CONTINUE_PROMPT,
     MAX_CONTINUATIONS,
     REISSUE_TOOL_CALL,
+    STEP_LIMIT_PROMPT,
     FailureReason,
     RunOutcome,
     run_tool_loop,
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
 
 QUESTION = LLMMessage.user("What is 2 + 2?")
 CONTINUE = LLMMessage.user(CONTINUE_PROMPT)
+HAND_OFF = LLMMessage.user(STEP_LIMIT_PROMPT)
 
 
 class RaisingTool(BaseTool):
@@ -210,13 +214,13 @@ class TestRunToolLoop:
         assert tool_result.content.endswith("Error: Command exited with code 3.")
 
     @pytest.mark.asyncio
-    async def test_iteration_cap_ends_with_a_call_without_tools(self, registry: ToolRegistry) -> None:
+    async def test_step_limit_ends_with_a_hand_off_turn(self, registry: ToolRegistry) -> None:
         tools = registry.to_anthropic_tools()
         client = FakeLLMClient(
             [
                 fake_tool_calls(fake_tool_call("calculator", {"expression": "1 + 1"})),
                 fake_tool_calls(fake_tool_call("calculator", {"expression": "2 + 2"})),
-                fake_text("Stopping here."),
+                fake_text("Done: 1 + 1 and 2 + 2. Remaining: the answer."),
             ]
         )
 
@@ -231,34 +235,83 @@ class TestRunToolLoop:
             max_iterations=2,
         )
 
-        # The run did not finish: the final call's text is partial output.
+        # The run did not finish: its output is the hand-off summary.
         assert (result.outcome, result.reason, result.text) == (
             RunOutcome.FAILED,
             FailureReason.STEP_LIMIT,
-            "Stopping here.",
+            "Done: 1 + 1 and 2 + 2. Remaining: the answer.",
         )
-        assert [request.tools for request in client.requests] == [tools, tools, None]
+        # max_iterations calls, then the hand-off turn: it keeps the tool definitions, but no tool may be called.
+        assert [(request.tools, request.tool_choice) for request in client.requests] == [
+            (tools, ToolChoice.AUTO),
+            (tools, ToolChoice.AUTO),
+            (tools, ToolChoice.NONE),
+        ]
         for request in client.requests:
             assert (request.system_prompt, request.temperature, request.max_tokens) == ("Be brief.", 0.2, 256)
         assert [m.content for m in result.history if m.role == MessageRole.TOOL] == ["2", "4"]
+        assert client.requests[2].messages[-1] == HAND_OFF
         assert client.requests[2].messages == result.history
 
     @pytest.mark.asyncio
-    async def test_iteration_cap_keeps_the_text_of_a_truncated_turn(self, registry: ToolRegistry) -> None:
-        client = FakeLLMClient([fake_max_tokens("The answer"), fake_text(" is 4.")])
+    async def test_step_limit_defaults_to_default_max_tool_iterations(self, registry: ToolRegistry) -> None:
+        tool_turns = [
+            fake_tool_calls(fake_tool_call("calculator", {"expression": "1 + 1"}))
+            for _ in range(DEFAULT_MAX_TOOL_ITERATIONS)
+        ]
+        client = FakeLLMClient([*tool_turns, fake_text("Hand-off.")])
 
-        result = await run_tool_loop(client, [QUESTION], registry.to_anthropic_tools(), registry, max_iterations=1)
+        result = await run_tool_loop(client, [QUESTION], registry.to_anthropic_tools(), registry)
 
+        assert (result.reason, result.text) == (FailureReason.STEP_LIMIT, "Hand-off.")
+        assert len(client.requests) == DEFAULT_MAX_TOOL_ITERATIONS + 1
+
+    @pytest.mark.asyncio
+    async def test_hand_off_is_the_output_after_a_truncated_turn(self, registry: ToolRegistry) -> None:
+        tools = registry.to_anthropic_tools()
+        client = FakeLLMClient([fake_max_tokens("The answer"), fake_text("Hand-off: the answer is 4.")])
+
+        result = await run_tool_loop(client, [QUESTION], tools, registry, max_iterations=1)
+
+        # The hand-off answers STEP_LIMIT_PROMPT, not CONTINUE_PROMPT: the cut-off text stays in the history only.
         assert (result.outcome, result.reason, result.text) == (
             RunOutcome.FAILED,
             FailureReason.STEP_LIMIT,
-            "The answer is 4.",
+            "Hand-off: the answer is 4.",
         )
-        assert client.requests[1].tools is None
-        assert client.requests[1].messages == [QUESTION, LLMMessage.assistant("The answer"), CONTINUE]
+        assert (client.requests[1].tools, client.requests[1].tool_choice) == (tools, ToolChoice.NONE)
+        assert client.requests[1].messages == [QUESTION, LLMMessage.assistant("The answer"), CONTINUE, HAND_OFF]
 
     @pytest.mark.asyncio
-    async def test_error_at_the_iteration_cap_is_an_llm_error(self, registry: ToolRegistry) -> None:
+    async def test_tool_call_in_the_hand_off_turn_is_not_run(
+        self, registry: ToolRegistry, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # A provider without tool choice none (Ollama) can still return a tool call on the hand-off turn.
+        recorder = RecordingTool("recording")
+        registry.register(recorder)
+        client = FakeLLMClient(
+            [
+                fake_tool_calls(fake_tool_call("recording", {"step": 1})),
+                fake_tool_calls(fake_tool_call("recording", {"step": 2}), content="Hand-off."),
+            ]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="marvin.loop"):
+            result = await run_tool_loop(client, [QUESTION], registry.to_anthropic_tools(), registry, max_iterations=1)
+
+        assert recorder.calls == [{"step": 1}]
+        assert (result.outcome, result.reason, result.text) == (
+            RunOutcome.FAILED,
+            FailureReason.STEP_LIMIT,
+            "Hand-off.",
+        )
+        # The call is dropped from the last turn, so a history built from it has no unanswered tool call.
+        assert result.response.tool_calls == []
+        assert result.history[-1] == HAND_OFF
+        assert "Not running 1 tool call(s) from the step-limit hand-off turn" in caplog.messages
+
+    @pytest.mark.asyncio
+    async def test_error_in_the_hand_off_turn_is_an_llm_error(self, registry: ToolRegistry) -> None:
         tools = registry.to_anthropic_tools()
         client = FakeLLMClient(
             [fake_tool_calls(fake_tool_call("calculator", {"expression": "2 + 2"})), fake_error("overloaded")]
@@ -272,7 +325,10 @@ class TestRunToolLoop:
             "Error: overloaded",
             "",
         )
-        assert [request.tools for request in client.requests] == [tools, None]
+        assert [(request.tools, request.tool_choice) for request in client.requests] == [
+            (tools, ToolChoice.AUTO),
+            (tools, ToolChoice.NONE),
+        ]
 
     @pytest.mark.asyncio
     async def test_llm_error_fails_the_run(self, registry: ToolRegistry) -> None:

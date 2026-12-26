@@ -92,6 +92,7 @@ async def _run_agent(
             envelope.task_prompt(working_directory=str(workspace.path), work_branch=workspace.branch),
             conversation_history=messages,
             enable_tools=envelope.enable_tools,
+            max_tool_iterations=envelope.max_tool_iterations,
         )
     finally:
         stop_background_processes()
