@@ -1,5 +1,5 @@
 # Copyright (c) 2026 MNKT
-"""Tests for LLM client request kwargs, checked against the installed provider SDKs."""
+"""Tests for LLM client requests and reply parsing, checked against the installed provider SDKs."""
 
 import inspect
 from types import SimpleNamespace
@@ -12,6 +12,7 @@ from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
 from anthropic.resources.messages import AsyncMessages
 from google import genai
 from google.genai import types as genai_types
+from ollama import ChatResponse
 from openai import AsyncOpenAI
 
 from marvin.llm.anthropic_client import AnthropicClient
@@ -19,6 +20,7 @@ from marvin.llm.base import LLMMessage, StopReason, ToolCall
 from marvin.llm.bedrock_client import BedrockClient
 from marvin.llm.factory import create_llm_client
 from marvin.llm.gemini_client import GeminiClient
+from marvin.llm.ollama_client import OllamaClient
 from marvin.llm.openai_client import OpenAIClient
 from marvin.loop import run_tool_loop
 from marvin.models import AgentConfig, LLMProvider
@@ -28,6 +30,8 @@ from marvin.tools.builtin import CalculatorTool
 
 SAMPLING_PARAMS = {"temperature", "top_p", "top_k"}
 MESSAGES = [LLMMessage.user("What is 2 + 2?")]
+# The tool call that the Gemini and Ollama tool-call replies below parse to.
+CALCULATOR_CALL = ToolCall(id="call_0", name="calculator", arguments={"expression": "2 + 2"})
 
 
 def _assert_sdk_accepts(sdk_method: Any, kwargs: dict[str, Any]) -> None:
@@ -101,7 +105,7 @@ class TestAnthropicClient:
         registry = ToolRegistry()
         registry.register(CalculatorTool())
 
-        response, _ = await run_tool_loop(
+        result = await run_tool_loop(
             client,
             MESSAGES,
             registry.to_anthropic_tools(),
@@ -110,7 +114,7 @@ class TestAnthropicClient:
             max_iterations=1,
         )
 
-        assert response.stop_reason == StopReason.END_TURN
+        assert result.response.stop_reason == StopReason.END_TURN
         assert create.await_count == 2
         for call in create.call_args_list:
             assert not SAMPLING_PARAMS & call.kwargs.keys()
@@ -206,8 +210,7 @@ class TestBedrockClient:
         monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "bedrock-api-key")
         assert BedrockClient(model=BEDROCK_MODEL)._get_client().api_key == "bedrock-api-key"
 
-    # generate() turns request errors into an "Error: ..." reply, and entrypoint.py exits 0 on a reply.
-    # Setup errors must raise from generate() instead, so the task exits 1.
+    # Setup errors raise from generate() before any request, so the task exits 1.
 
     @pytest.mark.asyncio
     async def test_missing_credentials_fail_the_task(self, monkeypatch) -> None:
@@ -256,22 +259,31 @@ class TestBedrockClient:
         create = AsyncMock(side_effect=[ANTHROPIC_TOOL_REPLY, ANTHROPIC_TEXT_REPLY])
 
         with patch.object(AsyncMessages, "create", create):
-            text, _ = await runner.chat("What is 2 + 2?")
+            result = await runner.chat("What is 2 + 2?")
 
-        assert text == "4"
+        assert (result.succeeded, result.text) == (True, "4")
         tool_use_call, final_call = (call.kwargs for call in create.call_args_list)
         assert tool_use_call["tools"] == runner.registry.to_anthropic_tools()
         tool_result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "4"}
         assert final_call["messages"][-1]["content"] == [tool_result]
 
 
-def _gemini_client() -> tuple[GeminiClient, AsyncMock]:
+GEMINI_TEXT_PART = SimpleNamespace(text="4", function_call=None)
+GEMINI_TOOL_CALL_PART = SimpleNamespace(
+    text=None, function_call=SimpleNamespace(name="calculator", args={"expression": "2 + 2"})
+)
+
+
+def _gemini_client(
+    part: SimpleNamespace = GEMINI_TEXT_PART,
+    finish_reason: genai_types.FinishReason = genai_types.FinishReason.STOP,
+) -> tuple[GeminiClient, AsyncMock]:
     generate_content = AsyncMock(
         return_value=SimpleNamespace(
             candidates=[
                 SimpleNamespace(
-                    content=SimpleNamespace(parts=[SimpleNamespace(text="4", function_call=None)]),
-                    finish_reason="STOP",
+                    content=SimpleNamespace(parts=[part]),
+                    finish_reason=finish_reason,
                 )
             ],
             usage_metadata=SimpleNamespace(prompt_token_count=1, candidates_token_count=1),
@@ -314,9 +326,68 @@ class TestGeminiClient:
         for content in contents:
             genai_types.Content.model_validate(content)
 
+    @pytest.mark.parametrize(
+        ("finish_reason", "stop_reason"),
+        [
+            (genai_types.FinishReason.MAX_TOKENS, StopReason.MAX_TOKENS),
+            (genai_types.FinishReason.STOP, StopReason.TOOL_USE),
+        ],
+        ids=["cut-off", "complete"],
+    )
+    @pytest.mark.asyncio
+    async def test_stop_reason_with_tool_calls(
+        self, finish_reason: genai_types.FinishReason, stop_reason: StopReason
+    ) -> None:
+        client, _ = _gemini_client(GEMINI_TOOL_CALL_PART, finish_reason)
+
+        response = await client.generate(MESSAGES)
+
+        # A cut-off reply keeps its tool calls: the loop answers each with a reissue request.
+        assert (response.stop_reason, response.tool_calls) == (stop_reason, [CALCULATOR_CALL])
+
     def test_default_model(self, monkeypatch) -> None:
         monkeypatch.delenv("DEFAULT_GEMINI_MODEL", raising=False)
         assert GeminiClient().model == "gemini-3.6-flash"
+
+
+def _ollama_client(done_reason: str) -> tuple[OllamaClient, AsyncMock]:
+    """An Ollama client whose reply calls the calculator and ends with `done_reason`."""
+    chat = AsyncMock(
+        return_value=ChatResponse.model_validate(
+            {
+                "model": "llama3.2",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "calculator", "arguments": {"expression": "2 + 2"}}}],
+                },
+                "done": True,
+                "done_reason": done_reason,
+                "prompt_eval_count": 1,
+                "eval_count": 1,
+            }
+        )
+    )
+    client = OllamaClient()
+    client._client = MagicMock()
+    client._client.chat = chat
+    return client, chat
+
+
+class TestOllamaClient:
+    @pytest.mark.parametrize(
+        ("done_reason", "stop_reason"),
+        [("length", StopReason.MAX_TOKENS), ("stop", StopReason.TOOL_USE)],
+        ids=["cut-off", "complete"],
+    )
+    @pytest.mark.asyncio
+    async def test_stop_reason_with_tool_calls(self, done_reason: str, stop_reason: StopReason) -> None:
+        client, _ = _ollama_client(done_reason)
+
+        response = await client.generate(MESSAGES)
+
+        # A cut-off reply keeps its tool calls: the loop answers each with a reissue request.
+        assert (response.stop_reason, response.tool_calls) == (stop_reason, [CALCULATOR_CALL])
 
 
 def _openai_client() -> tuple[OpenAIClient, AsyncMock]:

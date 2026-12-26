@@ -24,9 +24,9 @@ class BedrockClient(AnthropicClient):
             region = os.getenv("BEDROCK_AWS_REGION") or None
             profile = os.getenv("BEDROCK_AWS_PROFILE") or None
             client = AsyncAnthropicBedrockMantle(aws_region=region, aws_profile=profile)
-            # The SDK resolves credentials per request, and generate() turns request errors into a reply,
-            # so the task would exit 0. Check here, outside generate()'s try. `client.api_key` is None
-            # unless a Bedrock API key (AWS_BEARER_TOKEN_BEDROCK) replaces SigV4 signing.
+            # The SDK resolves credentials per request. Check here, so missing ones fail the run before any
+            # request, with a message that names the profile. `client.api_key` is None unless a Bedrock API
+            # key (AWS_BEARER_TOKEN_BEDROCK) replaces SigV4 signing.
             if client.api_key is None and boto3.Session(profile_name=profile).get_credentials() is None:
                 raise RuntimeError(f"No AWS credentials for Bedrock (profile: {profile or 'default credential chain'})")
             self._client = client

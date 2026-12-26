@@ -25,8 +25,10 @@ from tests.integration.conftest import (
     GITHUB_TOKEN_VALUE,
     MAX_RECEIVE_COUNT,
     SANDBOX_ISSUE_URL,
+    SANDBOX_PR_HEAD,
     SANDBOX_PR_URL,
     SANDBOX_REPOSITORY,
+    SANDBOX_WORK_BRANCH,
     Pipeline,
     make_envelope,
 )
@@ -189,6 +191,7 @@ class TestShortTaskInlinePath:
         assert SANDBOX_REPOSITORY in task
         assert SANDBOX_ISSUE_URL in task
         assert "review" in task
+        assert f"Work branch: {SANDBOX_PR_HEAD}\n" in task  # the head of PR 123, which closes the issue
         assert task.endswith("Focus the review on error handling.")
 
 
@@ -270,6 +273,7 @@ class TestMediumTaskFargatePath:
         # The container starts with exactly the environment RunTask recorded.
         assert _run_inline(monkeypatch, overrides["TASK_ENVELOPE_JSON"]) == 0
 
+        assert f"Work branch: {SANDBOX_WORK_BRANCH}\n" in _user_prompt(pipeline.llm.requests[0])
         assert len(pipeline.gh.find("pr", "create")) == 1
         comments = pipeline.gh.find("issue", "comment")
         assert len(comments) == 1
@@ -278,6 +282,25 @@ class TestMediumTaskFargatePath:
         memory = _read_daily_memory(pipeline.s3_context_prefix)
         assert "task-develop-002" in memory
         assert SANDBOX_PR_URL in memory
+
+
+class TestFailedRunPath:
+    """A run that fails exits 1, so the launcher leaves its message for redelivery."""
+
+    def test_llm_api_error_exits_1_and_memory_records_the_outcome(self, monkeypatch, pipeline: Pipeline) -> None:
+        pipeline.llm.script([])  # the stub answers every request with HTTP 500
+        envelope = make_envelope(
+            task_id="task-review-005",
+            action="review",
+            duration_hint_seconds=SHORT_TASK_DURATION_SECONDS,
+            github_token_secret_id=pipeline.github_token_secret_id,
+        )
+
+        assert _run_inline(monkeypatch, json.dumps(envelope)) == 1
+
+        memory = _read_daily_memory(pipeline.s3_context_prefix)
+        assert "## task-review-005\n\nOutcome: failed (llm_error)\n" in memory
+        assert "Error:" not in memory
 
 
 class TestFailedTaskDlqPath:

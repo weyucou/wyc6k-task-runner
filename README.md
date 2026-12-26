@@ -28,7 +28,7 @@ python -m marvin
 
 ## Local Docker run
 
-Runs real tasks in the production agent-worker image and `entrypoint.py`, launched with `TASK_ENVELOPE_JSON` exactly as ECS does. The launcher (`python -m marvin.launchers`) polls SQS and runs `docker run --rm -e TASK_ENVELOPE_JSON ... weyucou/agent-worker:local` per envelope, the local equivalent of `ecs:RunTask`. It deletes the SQS message only when the container exits `0`; exit `1`/`2` leaves it for redelivery (or the DLQ).
+Runs real tasks in the production agent-worker image and `entrypoint.py`, launched with `TASK_ENVELOPE_JSON` exactly as ECS does. The launcher (`python -m marvin.launchers`) polls SQS and runs `docker run --rm -e TASK_ENVELOPE_JSON ... weyucou/agent-worker:local` per envelope, the local equivalent of `ecs:RunTask`. It deletes the SQS message only when the container exits `0`, which `entrypoint.py` does only when the run succeeded. Exit `1` (the run failed: `llm_error`, `step_limit`, `output_limit` or an exception) or `2` (setup failure) leaves it for redelivery (or the DLQ).
 
 ### Setup and run on Ubuntu Linux
 
@@ -111,9 +111,10 @@ aws --endpoint-url http://localhost:4566 sqs create-queue --queue-name tasks
 aws --endpoint-url http://localhost:4566 s3 mb s3://local-context
 echo "# Local customer" | aws --endpoint-url http://localhost:4566 s3 cp - s3://local-context/customers/cust-001/CLAUDE.md
 
-# Enqueue a test envelope (v1 contract). The agent runs in a clone of `repository`, so name one
-# GITHUB_TOKEN can read; the issue only appears in the prompt here
-export REPOSITORY=your-org/your-repo
+# Enqueue a test envelope (v1 contract). The agent runs in a clone of `repository`, on a work branch
+# named after the issue's title, so name a repository GITHUB_TOKEN can read and one of its issues.
+# The tools are off, so nothing is pushed
+export REPOSITORY=your-org/your-repo ISSUE=1
 cat > envelope.json <<EOF
 {
   "schema_version": 1,
@@ -121,8 +122,8 @@ cat > envelope.json <<EOF
   "customer_id": "cust-001",
   "task_source_id": 1,
   "repository": "$REPOSITORY",
-  "issue_url": "https://github.com/$REPOSITORY/issues/1",
-  "action": "review",
+  "issue_url": "https://github.com/$REPOSITORY/issues/$ISSUE",
+  "action": "develop",
   "agent": {"provider": "anthropic", "model_name": "claude-sonnet-5-5", "tool_profile": "minimal"},
   "context_s3_prefix": "s3://local-context/customers/cust-001/projects/demo/",
   "user_message": "Reply with one short sentence.",
@@ -199,7 +200,7 @@ An envelope with `"provider": "bedrock"` runs Claude through Amazon Bedrock. The
 
 - **Model**: set `agent.model_name` to the Bedrock model ID, e.g. `anthropic.claude-sonnet-5-5`: provider prefix, no `global.`/`us.` geography prefix (the region selects the endpoint). The default `claude-sonnet-5-5` is an Anthropic API ID, which Bedrock rejects.
 - **IAM**: the credentials need `bedrock-mantle:CreateInference`. The ECS task role gets it from weyucou/wyc6k-infra#26.
-- **Model access**: the AWS account must have accepted Anthropic's model agreement in the Bedrock console (Model access). Until it has, Mantle answers `404 The model '…' does not exist` or `403 … is not available for this account`, and `aws bedrock get-foundation-model-availability --model-id anthropic.claude-sonnet-5-5` reports `agreementAvailability: NOT_AVAILABLE`.
+- **Model access**: the AWS account must have accepted Anthropic's model agreement in the Bedrock console (Model access) and submitted the one-time Anthropic use-case form (`aws bedrock get-use-case-for-model-access` shows whether it has). Until then, Mantle answers `404 The model '…' does not exist` or `403 … is not available for this account`, and `aws bedrock get-foundation-model-availability --model-id anthropic.claude-sonnet-5-5` shows the agreement status (`agreementAvailability`).
 - **Credentials**: the default AWS credential chain, i.e. the ECS task role on Fargate, or env credentials or a profile locally. With none, the task exits `1` before any request.
 - **Bedrock API keys**: if `AWS_BEARER_TOKEN_BEDROCK` (or `ANTHROPIC_AWS_API_KEY`) is set in the agent's environment and `BEDROCK_AWS_PROFILE` is not, the SDK sends it as a bearer token in place of IAM signing.
 - **Limitation**: the `image` tool still calls the Anthropic API and needs `ANTHROPIC_API_KEY`.
@@ -225,7 +226,7 @@ export TASK_ENVELOPE_JSON='{
 uv run python entrypoint.py; echo "exit=$?"
 ```
 
-Exit `0` alone does not prove the call worked: an API error, such as a wrong model ID or a missing IAM permission, comes back as an `Error: ...` reply and the task still exits `0`. Check the reply in today's memory entry (step 4).
+Exit `0` means the call worked. An API error, such as a wrong model ID or a missing IAM permission, fails the run: exit `1` with `reason=llm_error`, and the message in the log. The reply is in today's memory entry (step 4).
 
 ## Requirements
 
@@ -233,6 +234,7 @@ Exit `0` alone does not prove the call worked: an API error, such as a wrong mod
 - [uv](https://docs.astral.sh/uv/) package manager
 - Docker Engine with the compose plugin (LocalStack, local Docker run)
 - AWS CLI v2 (local Docker run)
+- ripgrep (`rg`): the `grep` and `glob` tools and their tests
 
 Install commands for Ubuntu: [Setup and run on Ubuntu Linux](#setup-and-run-on-ubuntu-linux).
 
@@ -256,6 +258,8 @@ All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered vi
 | `WriteTool` | `write` | Yes | Write/overwrite a file |
 | `EditTool` | `edit` | Yes | Targeted unique-string replacement in a file |
 | `ApplyPatchTool` | `apply_patch` | Yes | Apply a unified diff patch via the `patch` CLI |
+| `GrepTool` | `grep` | No | Search file contents by regular expression via ripgrep; `path:line: text` per match |
+| `GlobTool` | `glob` | No | Find files by glob pattern via ripgrep |
 | `ExecTool` | `exec` | Yes | Run shell commands (includes `gh` CLI for GitHub) |
 | `ProcessTool` | `process` | Yes | Manage long-running background shell sessions |
 | `WebFetchTool` | `web_fetch` | No | Fetch URL content as plain text |
@@ -265,6 +269,8 @@ All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered vi
 | `ImageTool` | `image` | No | Analyze images via Claude vision |
 | `BrowserTool` | `browser` | Yes | Browser automation via Playwright |
 
+`grep` and `glob` run `rg` with a 30 s timeout and return up to `limit` results (default 100), noting when they cut the list; `grep` cuts lines at 500 characters. Both skip `.git` and whatever `.gitignore` excludes, even when `include` or the glob names it; hidden files are included.
+
 ### Tool Profiles
 
 An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, minus `tools_deny` (`AgentConfig.get_allowed_tools`, `marvin/models.py`). Names that are not registered are ignored.
@@ -272,7 +278,7 @@ An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, min
 | Profile | Tools |
 |---------|-------|
 | `minimal` | None |
-| `coding` | `apply_patch`, `askcc_run`, `browser_fetch`, `edit`, `exec`, `github_issue`, `github_pr`, `image`, `memory_retrieve`, `memory_search`, `memory_store`, `process`, `read`, `sessions_send`, `sessions_spawn`, `web_fetch`, `web_search`, `write` |
+| `coding` | `apply_patch`, `askcc_run`, `browser_fetch`, `edit`, `exec`, `github_issue`, `github_pr`, `glob`, `grep`, `image`, `memory_retrieve`, `memory_search`, `memory_store`, `process`, `read`, `sessions_send`, `sessions_spawn`, `web_fetch`, `web_search`, `write` |
 | `messaging` | None. It matches names starting with `send`, `message`, `notify`, `email`, `slack` or `telegram`; no registered tool has one |
 | `full` (default) | All registered tools |
 
@@ -289,7 +295,7 @@ An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, min
 Not enforced:
 
 - `exec` and `process` run any command as root (the agent-worker image sets no `USER`), with the worker's full environment, including `GITHUB_TOKEN` and AWS credentials. They reach any address, metadata endpoints included. The CLIs that `sessions_spawn` and `askcc_run` start run the same way.
-- No path restriction: file tools read and write, and `image` reads, any path the process can.
+- No path restriction: file tools read and write, `grep` and `glob` search, and `image` reads, any path the process can.
 - DNS rebinding: the URL check resolves the host, then the HTTP client resolves it again to connect.
 - `browser`: Chromium follows redirects and loads subresources without the check.
 - Tool output is not redacted.
@@ -309,6 +315,7 @@ Not enforced:
 |------------|-------------|---------|
 | `playwright` + Chromium | `browser` | `pip install playwright && playwright install chromium` |
 | `claude` CLI | `sessions_spawn`, `sessions_send` | Install from [Claude Code](https://claude.ai/code) |
+| ripgrep (`rg`) | `grep`, `glob` | In the agent-worker image; locally `sudo apt install ripgrep` |
 
 ## Development
 
@@ -326,7 +333,7 @@ the daily memory file written back to S3. AWS is served in-process by
 LocalStack container or network access is required. The two external
 boundaries are stubbed: the model, behind an OpenAI-compatible endpoint the real
 client talks to, and GitHub, behind a recording `gh` stand-in on `PATH` plus a
-local bare repository for the runtime's clone.
+local bare repository for the runtime's clone and branch steps.
 
 ### Run Linter
 

@@ -1,7 +1,9 @@
 # Copyright (c) 2026 MNKT
 """Tests for entrypoint.py — one-shot Fargate runner."""
 
+import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,8 +12,12 @@ import pytest
 
 import entrypoint
 from marvin.context import CustomerContextBundle, MemoryEntry
+from marvin.llm.base import LLMMessage, LLMResponse
+from marvin.loop import MAX_CONTINUATIONS, FailureReason, LoopResult, RunOutcome, run_tool_loop
 from marvin.models import TaskEnvelope
+from marvin.tools import ToolRegistry
 from marvin.workspace import Workspace, WorkspaceError
+from tests.fake_llm import FakeLLMClient, fake_error, fake_max_tokens, fake_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -19,6 +25,8 @@ if TYPE_CHECKING:
 PRE_CONTRACT_ENVELOPE_JSON = (Path(__file__).parent / "fixtures" / "envelopes" / "pre_contract_sender.json").read_text(
     encoding="utf-8"
 )
+
+WORK_BRANCH = "feature/42-export-invoices"
 
 LEAK_MARKER = "sk-ant-LEAKMARKER"
 # agent.api_key is rejected at parse. It ends the JSON, where pydantic's truncated input_value would show it.
@@ -78,6 +86,28 @@ def _make_context_bundle() -> CustomerContextBundle:
     )
 
 
+def _succeeded(text: str = "reply") -> LoopResult:
+    """The result of a run whose answer is `text`."""
+    return LoopResult(fake_text(text), text, [], RunOutcome.SUCCEEDED)
+
+
+def _run_loop(*responses: LLMResponse, max_iterations: int = 10) -> LoopResult:
+    """Run the tool loop on scripted responses, for the result `AgentRunner.chat` would return."""
+    client = FakeLLMClient(list(responses))
+    messages = [LLMMessage.user("Do the task.")]
+    return asyncio.run(run_tool_loop(client, messages, None, ToolRegistry(), max_iterations=max_iterations))
+
+
+# The scripted responses, and the max_iterations, that end a run with each FailureReason.
+FAILED_RUNS = [
+    pytest.param([fake_error("invalid x-api-key")], 10, FailureReason.LLM_ERROR, id="llm_error"),
+    pytest.param([fake_text("Half done.")], 0, FailureReason.STEP_LIMIT, id="step_limit"),
+    pytest.param(
+        [fake_max_tokens("Part. ")] * (MAX_CONTINUATIONS + 1), 10, FailureReason.OUTPUT_LIMIT, id="output_limit"
+    ),
+]
+
+
 @pytest.fixture(autouse=True)
 def workspace_clone(tmp_path, monkeypatch) -> Iterator[MagicMock]:
     """Stand in for the clone step, so the agent runs in tmp_path (tests/test_workspace.py covers the clone).
@@ -88,6 +118,14 @@ def workspace_clone(tmp_path, monkeypatch) -> Iterator[MagicMock]:
     workspace = Workspace(path=tmp_path, repository="acme-corp/billing-api", login="sandbox-bot")
     with patch("entrypoint.clone", return_value=workspace) as mock_clone:
         yield mock_clone
+
+
+@pytest.fixture(autouse=True)
+def workspace_branch(workspace_clone) -> Iterator[MagicMock]:
+    """Stand in for the branch step, which leaves the clone on WORK_BRANCH (tests/test_workspace.py covers it)."""
+    workspace = replace(workspace_clone.return_value, branch=WORK_BRANCH, default_branch="main")
+    with patch("entrypoint.checkout_branch", return_value=workspace) as mock_checkout:
+        yield mock_checkout
 
 
 class TestMainExitCodes:
@@ -154,7 +192,7 @@ class TestMainExitCodes:
         assert {tuple(error["loc"]) for error in failure["errors"]} == {("repository",)}
         workspace_clone.assert_not_called()
 
-    def test_clone_failure_returns_2(self, monkeypatch, capsys, workspace_clone) -> None:
+    def test_clone_failure_returns_2(self, monkeypatch, capsys, workspace_clone, workspace_branch) -> None:
         monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict()))
         workspace_clone.side_effect = WorkspaceError("git clone failed: repository not found")
         with (
@@ -165,9 +203,26 @@ class TestMainExitCodes:
             mock_svc_cls.return_value.pull.return_value = _make_context_bundle()
             assert entrypoint.main() == 2
         mock_runner_cls.assert_not_called()
+        workspace_branch.assert_not_called()
         [failure] = [line for line in _log_lines(capsys) if line["event"] == "Failed to clone repository"]
         assert failure["step"] == "clone"
         assert failure["error"] == "git clone failed: repository not found"
+
+    def test_branch_failure_returns_2(self, monkeypatch, capsys, workspace_branch) -> None:
+        monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict(action="review")))
+        error = "issue #42 has 0 open PRs that close it; a review needs exactly 1"
+        workspace_branch.side_effect = WorkspaceError(error)
+        with (
+            patch("entrypoint.CredentialResolver.resolve", return_value=None),
+            patch("entrypoint.ContextBundleService") as mock_svc_cls,
+            patch("entrypoint.AgentRunner") as mock_runner_cls,
+        ):
+            mock_svc_cls.return_value.pull.return_value = _make_context_bundle()
+            assert entrypoint.main() == 2
+        mock_runner_cls.assert_not_called()
+        [failure] = [line for line in _log_lines(capsys) if line["event"] == "Failed to check out the work branch"]
+        assert failure["step"] == "branch"
+        assert failure["error"] == error
 
     def test_agent_run_failure_returns_1(self, monkeypatch) -> None:
         monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict()))
@@ -190,7 +245,7 @@ class TestMainExitCodes:
             mock_svc = mock_svc_cls.return_value
             mock_svc.pull.return_value = _make_context_bundle()
             mock_svc.push_memory.return_value = None
-            mock_runner_cls.return_value.chat = AsyncMock(return_value=("Agent reply", []))
+            mock_runner_cls.return_value.chat = AsyncMock(return_value=_succeeded("Agent reply"))
             assert entrypoint.main() == 0
 
     def test_memory_write_failure_still_returns_0(self, monkeypatch) -> None:
@@ -203,7 +258,7 @@ class TestMainExitCodes:
             mock_svc = mock_svc_cls.return_value
             mock_svc.pull.return_value = _make_context_bundle()
             mock_svc.push_memory.side_effect = Exception("S3 write failed")
-            mock_runner_cls.return_value.chat = AsyncMock(return_value=("Agent reply", []))
+            mock_runner_cls.return_value.chat = AsyncMock(return_value=_succeeded("Agent reply"))
             assert entrypoint.main() == 0
 
 
@@ -219,7 +274,7 @@ class TestMainContextBundle:
             mock_svc = mock_svc_cls.return_value
             mock_svc.pull.return_value = bundle
             mock_svc.push_memory.return_value = None
-            mock_runner_cls.return_value.chat = AsyncMock(return_value=("reply", []))
+            mock_runner_cls.return_value.chat = AsyncMock(return_value=_succeeded())
             entrypoint.main()
             _, kwargs = mock_runner_cls.call_args
             assert kwargs["context_bundle"] is bundle
@@ -235,7 +290,7 @@ class TestMainContextBundle:
             mock_svc = mock_svc_cls.return_value
             mock_svc.pull.return_value = _make_context_bundle()
             mock_svc.push_memory.return_value = None
-            mock_runner_cls.return_value.chat = AsyncMock(return_value=("summary text", []))
+            mock_runner_cls.return_value.chat = AsyncMock(return_value=_succeeded("summary text"))
             entrypoint.main()
             assert mock_svc.push_memory.call_count == 1
             _, kwargs = mock_svc.push_memory.call_args
@@ -256,7 +311,7 @@ class TestMainRunsTheTask:
             patch("entrypoint.AgentRunner") as mock_runner_cls,
         ):
             mock_svc_cls.return_value.pull.return_value = _make_context_bundle()
-            mock_runner_cls.return_value.chat = AsyncMock(return_value=("reply", []))
+            mock_runner_cls.return_value.chat = AsyncMock(return_value=_succeeded())
             assert entrypoint.main() == 0
         return mock_svc_cls.return_value, mock_runner_cls
 
@@ -267,11 +322,12 @@ class TestMainRunsTheTask:
         assert kwargs["agent"] == TaskEnvelope.model_validate(envelope_dict).agent_config("sk-resolved")
         assert kwargs["session_id"] == "task-001"
 
-    def test_chat_receives_the_task_prompt(self, monkeypatch) -> None:
+    def test_chat_receives_the_task_prompt(self, monkeypatch, tmp_path) -> None:
         envelope_dict = _make_envelope_dict()
         _, mock_runner_cls = self._run(monkeypatch, envelope_dict)
         prompt = mock_runner_cls.return_value.chat.call_args.args[0]
-        assert prompt == TaskEnvelope.model_validate(envelope_dict).task_prompt()
+        envelope = TaskEnvelope.model_validate(envelope_dict)
+        assert prompt == envelope.task_prompt(working_directory=str(tmp_path), work_branch=WORK_BRANCH)
 
     def test_context_read_and_memory_written_at_context_s3_prefix(self, monkeypatch) -> None:
         mock_svc, _ = self._run(monkeypatch, _make_envelope_dict())
@@ -288,10 +344,113 @@ class TestMainRunsTheTask:
         assert complete["task_source_id"] == 12
 
 
+class TestMainRunOutcome:
+    def _run(self, monkeypatch, chat: dict, *, push_memory_error: Exception | None = None) -> tuple[int, MagicMock]:
+        """Run main() with credentials, S3 and the runner patched; `chat` configures the runner's AsyncMock.
+
+        Returns the exit code and the patched ContextBundleService instance.
+        """
+        monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict()))
+        with (
+            patch("entrypoint.CredentialResolver.resolve", return_value=None),
+            patch("entrypoint.ContextBundleService") as mock_svc_cls,
+            patch("entrypoint.AgentRunner") as mock_runner_cls,
+        ):
+            mock_svc = mock_svc_cls.return_value
+            mock_svc.pull.return_value = _make_context_bundle()
+            mock_svc.push_memory.side_effect = push_memory_error
+            mock_runner_cls.return_value.chat = AsyncMock(**chat)
+            exit_code = entrypoint.main()
+        return exit_code, mock_svc
+
+    def test_succeeded_exits_0_and_writes_the_answer(self, monkeypatch, capsys) -> None:
+        exit_code, mock_svc = self._run(monkeypatch, {"return_value": _run_loop(fake_text("Agent reply"))})
+
+        assert exit_code == 0
+        entry: MemoryEntry = mock_svc.push_memory.call_args.args[1]
+        assert entry.content == "## task-001\n\nAgent reply\n"
+        final = _log_lines(capsys)[-1]
+        assert (final["event"], final["level"], final["exit_code"], final["outcome"], final["reason"]) == (
+            "Task complete",
+            "info",
+            0,
+            "succeeded",
+            None,
+        )
+
+    @pytest.mark.parametrize(("responses", "max_iterations", "reason"), FAILED_RUNS)
+    def test_failed_run_exits_1_and_writes_the_outcome(
+        self, monkeypatch, capsys, responses, max_iterations, reason
+    ) -> None:
+        result = _run_loop(*responses, max_iterations=max_iterations)
+        assert result.reason is reason
+
+        exit_code, mock_svc = self._run(monkeypatch, {"return_value": result})
+
+        assert exit_code == 1
+        entry: MemoryEntry = mock_svc.push_memory.call_args.args[1]
+        assert entry.content.startswith(f"## task-001\n\nOutcome: failed ({reason})\n")
+        assert "Error:" not in entry.content
+        final = _log_lines(capsys)[-1]
+        assert (final["event"], final["level"], final["exit_code"], final["outcome"], final["reason"]) == (
+            "Task complete",
+            "error",
+            1,
+            "failed",
+            reason,
+        )
+
+    def test_llm_error_detail_is_logged_and_kept_out_of_memory(self, monkeypatch, capsys) -> None:
+        exit_code, mock_svc = self._run(monkeypatch, {"return_value": _run_loop(fake_error("invalid x-api-key"))})
+
+        assert exit_code == 1
+        entry: MemoryEntry = mock_svc.push_memory.call_args.args[1]
+        assert entry.content == "## task-001\n\nOutcome: failed (llm_error)\n"
+        [failed] = [line for line in _log_lines(capsys) if line["event"] == "Agent run failed"]
+        assert (failed["level"], failed["outcome"], failed["reason"], failed["detail"]) == (
+            "error",
+            "failed",
+            "llm_error",
+            "Error: invalid x-api-key",
+        )
+
+    def test_partial_output_is_written_after_the_outcome(self, monkeypatch) -> None:
+        result = _run_loop(fake_text("Half done."), max_iterations=0)
+
+        exit_code, mock_svc = self._run(monkeypatch, {"return_value": result})
+
+        assert exit_code == 1
+        entry: MemoryEntry = mock_svc.push_memory.call_args.args[1]
+        assert entry.content == "## task-001\n\nOutcome: failed (step_limit)\n\nPartial output:\n\nHalf done.\n"
+
+    def test_memory_write_failure_on_a_failed_run_still_exits_1(self, monkeypatch) -> None:
+        exit_code, _ = self._run(
+            monkeypatch,
+            {"return_value": _run_loop(fake_error("overloaded"))},
+            push_memory_error=Exception("S3 write failed"),
+        )
+
+        assert exit_code == 1
+
+    def test_raised_exception_logs_a_failed_outcome(self, monkeypatch, capsys) -> None:
+        exit_code, mock_svc = self._run(monkeypatch, {"side_effect": RuntimeError("LLM timeout")})
+
+        assert exit_code == 1
+        mock_svc.push_memory.assert_not_called()
+        final = _log_lines(capsys)[-1]
+        assert (final["event"], final["level"], final["outcome"], final["reason"], final["error"]) == (
+            "Agent run failed",
+            "error",
+            "failed",
+            "exception",
+            "LLM timeout",
+        )
+
+
 class TestBackgroundProcessCleanup:
     @pytest.mark.parametrize(
         ("chat", "exit_code"),
-        [({"return_value": ("reply", [])}, 0), ({"side_effect": RuntimeError("LLM timeout")}, 1)],
+        [({"return_value": _succeeded()}, 0), ({"side_effect": RuntimeError("LLM timeout")}, 1)],
         ids=["run-succeeds", "run-raises"],
     )
     def test_background_processes_stopped_when_the_run_ends(self, monkeypatch, chat, exit_code) -> None:
