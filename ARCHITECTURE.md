@@ -25,7 +25,7 @@ ECS RunTask (TASK_ENVELOPE_JSON env var)
     ↓
 entrypoint.py
     1. Parse   — TaskEnvelope.model_validate_json(TASK_ENVELOPE_JSON) (v1 contract)
-    2. Resolve — CredentialResolver.resolve(envelope) → GITHUB_TOKEN env var; returns the LLM api_key
+    2. Resolve — CredentialResolver.resolve(envelope) → GITHUB_TOKEN env var; returns the LLM api_key (None for bedrock)
     3. Pull    — ContextBundleService.pull(context_s3_prefix) → CustomerContextBundle
     4. Clone   — workspace.clone(envelope, GITHUB_TOKEN) → <WORKSPACE_ROOT>/<mkdtemp>/<name>
     5. Branch  — workspace.checkout_branch(workspace, envelope, GITHUB_TOKEN) → work branch | PR head, then os.chdir into the clone
@@ -173,7 +173,7 @@ contract; it must never move into `marvin/`.
 | `marvin/loop.py` | `run_tool_loop()` — the tool-call loop, shared by every provider client |
 | `marvin/context.py` | `ContextBundleService` — reads customer context from S3 |
 | `marvin/workspace.py` | `clone()` — the per-run clone of the envelope's repository, with credentials and git identity; `checkout_branch()` — the work branch or the PR head in it |
-| `marvin/llm/` | LLM clients (Anthropic, Gemini, OpenAI, Ollama) |
+| `marvin/llm/` | LLM clients (Anthropic, Bedrock, Gemini, OpenAI, Ollama) |
 | `marvin/tools/` | Tool base classes, registry, built-in tools, coding tools, `ToolPolicy` (`policy.py`), URL checks (`urls.py`) |
 | `marvin/rate_limiter.py` | Thread-safe sliding-window rate limiter (keyed by agent name) |
 
@@ -182,7 +182,7 @@ contract; it must never move into `marvin/`.
 `TaskEnvelope` (`marvin/models.py`) is the v1 wire contract, field for field. The contract lives in wyc6k-spec ([docs/architecture.md §TaskEnvelope](https://github.com/weyucou/wyc6k-spec/blob/main/docs/architecture.md#taskenvelope-sqs-message-payload), ADR-008): change it there first.
 
 - **Task**: `repository` (`owner/name`), `issue_url` (an issue or PR in `repository`) and `action` (`develop` | `review`). `task_prompt()` builds the agent's task from them, then appends the optional `user_message`. Its `working_directory` and `work_branch` arguments add those lines to the environment block; `entrypoint.py` passes both, `marvin/worker.py` neither.
-- **`agent` block** (`AgentSpec`): `provider`, `model_name` and `tool_profile` (lowercase) are required; `max_tokens`, `tools_allow` and `tools_deny` are optional. `agent_config(api_key)` builds the runner's `AgentConfig` from it. `provider: bedrock` parses, but has no client until [#80](https://github.com/weyucou/wyc6k-task-runner/issues/80).
+- **`agent` block** (`AgentSpec`): `provider`, `model_name` and `tool_profile` (lowercase) are required; `max_tokens`, `tools_allow` and `tools_deny` are optional. `agent_config(api_key)` builds the runner's `AgentConfig` from it.
 - **No secrets on the wire**: `agent.api_key` is rejected. `CredentialResolver.resolve()` returns the key from `anthropic_api_key_secret_id` or `ANTHROPIC_API_KEY`. Endpoints such as `base_url` come from the runner environment (`OPENAI_BASE_URL` for `vllm`).
 - **Parse errors** name the field in the pydantic `loc`: an unknown `schema_version`, a missing `repository`, a `repository` name of `.` or `..`, an `issue_url` outside `repository`. `entrypoint.py` exits `2`. Unknown fields are ignored.
 - **Runner-internal**: `session_id` (defaults to `task_id`), `conversation_history` and `enable_tools`.
@@ -267,6 +267,7 @@ What is not enforced (root `exec` with the full environment, paths, DNS rebindin
 
 `BaseLLMClient` ABC with implementations for:
 - Anthropic Claude
+- Claude on Amazon Bedrock (`provider: bedrock`): `BedrockClient` subclasses `AnthropicClient` and swaps only the SDK client for `AsyncAnthropicBedrockMantle`, signed with AWS IAM credentials (no Anthropic API key). Settings `BEDROCK_AWS_REGION`, `BEDROCK_AWS_PROFILE`: [README](README.md#running-with-amazon-bedrock)
 - Google Gemini
 - Ollama (local)
 - OpenAI / vLLM
