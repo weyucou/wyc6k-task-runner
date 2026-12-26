@@ -145,15 +145,9 @@ async def run_tool_loop(
                 return LoopResult(response, text, conversation, RunOutcome.FAILED, FailureReason.OUTPUT_LIMIT)
 
             # Another turn: the model reissues the cut-off tool calls, which are skipped, or continues its text.
-            conversation.append(LLMMessage.assistant(response.content, response.tool_calls or None))
-            if response.has_tool_calls:
-                conversation.extend(
-                    LLMMessage.tool_result(call.id, REISSUE_TOOL_CALL, call.name, is_error=True)
-                    for call in response.tool_calls
-                )
-            else:
+            if not response.has_tool_calls:
                 parts.append(response.content)
-                conversation.append(LLMMessage.user(CONTINUE_PROMPT))
+            conversation.extend(_continuation(response))
             continue
 
         # If no tool calls, we're done
@@ -225,3 +219,20 @@ def _step_limit(response: LLMResponse, history: list[LLMMessage]) -> LoopResult:
         logger.warning("Not running %d tool call(s) from the step-limit hand-off turn", len(response.tool_calls))
         response = replace(response, tool_calls=[])
     return LoopResult(response, response.content, history, RunOutcome.FAILED, FailureReason.STEP_LIMIT)
+
+
+def _continuation(response: LLMResponse) -> list[LLMMessage]:
+    """The messages that follow a reply cut off at max_tokens.
+
+    Each of the reply's tool calls gets a request to reissue it, in place of a result. A reply without
+    tool calls gets a request to continue. An empty reply adds no assistant message: the Anthropic API
+    rejects one with a 400.
+    """
+    if response.has_tool_calls:
+        reissues = [
+            LLMMessage.tool_result(call.id, REISSUE_TOOL_CALL, call.name, is_error=True) for call in response.tool_calls
+        ]
+        return [LLMMessage.assistant(response.content, response.tool_calls), *reissues]
+    if not response.content:
+        return [LLMMessage.user(CONTINUE_PROMPT)]
+    return [LLMMessage.assistant(response.content), LLMMessage.user(CONTINUE_PROMPT)]

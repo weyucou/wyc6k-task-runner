@@ -3,16 +3,19 @@
 
 import asyncio
 import base64
+import fnmatch
+import itertools
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
 import threading
 import time
 from collections import deque
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING, Any
 from urllib.request import Request, urlopen
 
@@ -20,7 +23,7 @@ from marvin.tools.base import BaseTool, ToolParameter, ToolResult, ToolStatus
 from marvin.tools.urls import check_url, safe_urlopen
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -362,6 +365,276 @@ class ExecTool(BaseTool):
             output=output,
             error=f"Command exited with code {proc.returncode}.",
             data=data,
+        )
+
+
+_SEARCH_DEFAULT_LIMIT = 100
+_SEARCH_TIMEOUT_SECONDS = 30
+_GREP_MAX_LINE_CHARS = 500
+_GLOB_MAX_ALTERNATIVES = 100  # {a,b} groups multiply: {a,b}{c,d} is 4 globs
+# Both search tools: no ripgreprc, hidden files searched, .git skipped, .gitignore applied outside a git repo too,
+# output sorted by path (which makes rg single-threaded).
+_RG_COMMON_ARGS = ("--no-config", "--hidden", "--glob=!.git", "--no-require-git", "--sort=path", "--color=never")
+_RG_NOT_FOUND = "ripgrep (rg) not found on PATH. It ships in the agent-worker image; locally: apt install ripgrep"
+
+
+def _expand_braces(pattern: str) -> Iterator[str]:
+    """Yield `pattern` with its `{a,b}` alternatives expanded, innermost first: `*.{py,md}` -> `*.py`, `*.md`."""
+    match = re.search(r"\{([^{}]*)\}", pattern)
+    if match is None:
+        yield pattern
+        return
+    head, tail = pattern[: match.start()], pattern[match.end() :]
+    for option in match[1].split(","):
+        yield from _expand_braces(head + option + tail)
+
+
+def _segments_match(parts: tuple[str, ...], globs: list[str]) -> bool:
+    """Match path segments against glob segments: `**` spans any number of segments, the others are fnmatch globs.
+
+    fnmatch compiles a run of `*` without backtracking. pathlib's full_match backtracks, so a glob such as
+    `*a*a*a*a*a*b` hangs on a long file name.
+    """
+    reached = {0}  # how many path segments the glob segments so far can consume
+    for glob in globs:
+        if not reached:
+            return False
+        if glob == "**":
+            reached = set(range(min(reached), len(parts) + 1))
+        else:
+            reached = {i + 1 for i in reached if i < len(parts) and fnmatch.fnmatchcase(parts[i], glob)}
+    return len(parts) in reached
+
+
+def _glob_filter(pattern: str, root: str) -> Callable[[str], bool]:
+    """Return a test of whether a path under `root`, taken relative to `root`, matches the glob `pattern`.
+
+    `**` spans directories, `{a,b}` alternates, and a pattern without `/` matches file names at any depth.
+    The search tools filter rg's output with this, not with `rg --glob`: a glob overrides rg's .gitignore rules.
+    Raises ValueError when the `{a,b}` groups expand to more than _GLOB_MAX_ALTERNATIVES globs.
+    """
+    alternatives = list(itertools.islice(_expand_braces(pattern), _GLOB_MAX_ALTERNATIVES + 1))
+    if len(alternatives) > _GLOB_MAX_ALTERNATIVES:
+        raise ValueError(f"The glob expands to more than {_GLOB_MAX_ALTERNATIVES} {{a,b}} alternatives.")
+    globs = [(p if "/" in p else f"**/{p}").split("/") for p in alternatives]
+
+    def matches(path: str) -> bool:
+        parts = PurePosixPath(os.path.relpath(path, root)).parts
+        return any(_segments_match(parts, glob) for glob in globs)
+
+    return matches
+
+
+async def _run_ripgrep(args: list[str], take: Callable[[str], str | None], limit: int, empty: str) -> ToolResult:
+    """Run rg and turn each line it prints into a result with `take`; None drops the line.
+
+    Reads until rg exits, limit + 1 results are in (the extra one reports truncation) or _SEARCH_TIMEOUT_SECONDS
+    pass, then stops rg's process group if it still runs. `empty` is the output when nothing is found.
+    """
+    rg = shutil.which("rg")
+    if rg is None:
+        return ToolResult.from_error(_RG_NOT_FOUND)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            rg,
+            *_RG_COMMON_ARGS,
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,  # its own process group, for _terminate_process_group
+        )
+    except OSError as exc:
+        return ToolResult.from_error(f"Error running rg: {exc}")
+
+    assert proc.stdout is not None  # both pipes exist: stdout and stderr are PIPE
+    assert proc.stderr is not None
+    results: list[str] = []
+    stderr = bytearray()
+    readers = [asyncio.create_task(_read_into(proc.stderr, stderr))]
+    timed_out = False
+    try:
+        async with asyncio.timeout(_SEARCH_TIMEOUT_SECONDS):
+            while len(results) <= limit and (line := await proc.stdout.readline()):
+                if (result := take(line.decode(errors="replace").removesuffix("\n"))) is not None:
+                    results.append(result)
+            if len(results) <= limit:  # rg closed stdout, so it is exiting
+                await proc.wait()
+    except TimeoutError:
+        timed_out = True
+    finally:  # also on cancellation
+        if proc.returncode is None:
+            await _terminate_process_group(proc)
+        readers.append(asyncio.create_task(_read_into(proc.stdout, bytearray())))  # drain, so the pipes close
+        await asyncio.wait(readers, timeout=_PIPE_DRAIN_SECONDS)
+        for reader in readers:
+            reader.cancel()
+
+    output = "\n".join(results[:limit])
+    if timed_out:
+        message = f"Search timed out after {_SEARCH_TIMEOUT_SECONDS}s. Narrow the pattern or path."
+        return ToolResult.from_error(message, output=output)
+    if not results and proc.returncode not in {0, 1}:  # 1: nothing found; 2: an error, such as an invalid regex
+        return ToolResult.from_error(
+            f"rg exited with code {proc.returncode}: {stderr.decode(errors='replace').strip()}"
+        )
+    truncated = len(results) > limit
+    if truncated:
+        output += f"\n\n[Results truncated at {limit}. Narrow the pattern or path, or raise limit.]"
+    return ToolResult.success(output or empty, data={"count": min(len(results), limit), "truncated": truncated})
+
+
+class GrepTool(BaseTool):
+    """Search file contents with ripgrep."""
+
+    name = "grep"
+    description = (
+        "Search file contents for a regular expression (ripgrep). Returns matching lines as `path:line: text`, "
+        f"sorted by path; lines over {_GREP_MAX_LINE_CHARS} characters are cut. Respects .gitignore and skips .git; "
+        "hidden files are searched. Prefer this over running grep or rg with `exec`."
+    )
+    require_approval = False
+    parameters = [
+        ToolParameter(
+            name="pattern",
+            type="string",
+            description="Regular expression (Rust regex syntax), or a literal string when `literal` is true.",
+            required=True,
+        ),
+        ToolParameter(
+            name="path",
+            type="string",
+            description="File or directory to search. Defaults to the current directory, the repository root.",
+            required=False,
+            default="",
+        ),
+        ToolParameter(
+            name="include",
+            type="string",
+            description=(
+                "Glob for the files to search, matched against paths relative to `path`, e.g. `*.py` or "
+                "`src/**/*.ts`. A glob without `/` matches file names at any depth; `{a,b}` alternates."
+            ),
+            required=False,
+            default="",
+        ),
+        ToolParameter(
+            name="literal",
+            type="boolean",
+            description="Match the pattern as a literal string, not a regular expression.",
+            required=False,
+            default=False,
+        ),
+        ToolParameter(
+            name="ignore_case",
+            type="boolean",
+            description="Match case-insensitively.",
+            required=False,
+            default=False,
+        ),
+        ToolParameter(
+            name="limit",
+            type="number",
+            description=f"Maximum number of matching lines to return. Defaults to {_SEARCH_DEFAULT_LIMIT}.",
+            required=False,
+            default=_SEARCH_DEFAULT_LIMIT,
+        ),
+    ]
+
+    async def execute(
+        self,
+        *,
+        pattern: str,
+        path: str = "",
+        include: str = "",
+        literal: bool = False,
+        ignore_case: bool = False,
+        limit: int = _SEARCH_DEFAULT_LIMIT,
+    ) -> ToolResult:
+        """Search file contents; one `path:line: text` result per matching line."""
+        root = str(Path(path).expanduser()) if path else "."
+        try:
+            included = _glob_filter(include, root) if include else None
+        except ValueError as exc:
+            return ToolResult.from_error(str(exc))
+
+        def take(line: str) -> str | None:
+            file, separator, match = line.partition("\0")  # --null ends the path with NUL, so it may contain ":"
+            if not separator:  # a notice, such as "<path>: binary file matches ..."
+                return line
+            if included and not included(file):
+                return None
+            number, _, text = match.partition(":")
+            text = text.rstrip()
+            if len(text) > _GREP_MAX_LINE_CHARS:
+                text = text[:_GREP_MAX_LINE_CHARS] + "…"
+            return f"{file}:{number}: {text}"
+
+        args = [
+            "--line-number",
+            "--with-filename",
+            "--no-heading",
+            "--null",
+            # rg cuts lines longer than this many bytes, so no line overruns the stdout reader. At up to 4 bytes
+            # per character, its cut always falls past ours.
+            f"--max-columns={4 * _GREP_MAX_LINE_CHARS}",
+            "--max-columns-preview",
+        ]
+        if literal:
+            args.append("--fixed-strings")
+        if ignore_case:
+            args.append("--ignore-case")
+        args += ["--regexp", pattern]  # never read as an option, even when it starts with "-"
+        if path:
+            args += ["--", root]
+        return await _run_ripgrep(args, take, max(1, int(limit)), "No matches found.")
+
+
+class GlobTool(BaseTool):
+    """Find files by glob pattern with ripgrep."""
+
+    name = "glob"
+    description = (
+        "Find files by glob pattern, e.g. `**/*.py` or `src/**/*.{ts,tsx}` (ripgrep). Returns paths sorted by "
+        "path. Respects .gitignore and skips .git; hidden files are included."
+    )
+    require_approval = False
+    parameters = [
+        ToolParameter(
+            name="pattern",
+            type="string",
+            description=(
+                "Glob matched against paths relative to `path`. `**` matches any number of directories, `{a,b}` "
+                "alternates, and a glob without `/` matches file names at any depth."
+            ),
+            required=True,
+        ),
+        ToolParameter(
+            name="path",
+            type="string",
+            description="Directory to search. Defaults to the current directory, the repository root.",
+            required=False,
+            default="",
+        ),
+        ToolParameter(
+            name="limit",
+            type="number",
+            description=f"Maximum number of paths to return. Defaults to {_SEARCH_DEFAULT_LIMIT}.",
+            required=False,
+            default=_SEARCH_DEFAULT_LIMIT,
+        ),
+    ]
+
+    async def execute(self, pattern: str, path: str = "", limit: int = _SEARCH_DEFAULT_LIMIT) -> ToolResult:
+        """List the files under `path` that match `pattern`."""
+        root = str(Path(path).expanduser()) if path else "."
+        try:
+            matches = _glob_filter(pattern, root)
+        except ValueError as exc:
+            return ToolResult.from_error(str(exc))
+        args = ["--files", "--", root] if path else ["--files"]
+        return await _run_ripgrep(
+            args, lambda file: file if matches(file) else None, max(1, int(limit)), "No files found."
         )
 
 
@@ -1349,6 +1622,8 @@ def register_coding_tools(registry: Any) -> None:
         WriteTool(),
         EditTool(),
         ApplyPatchTool(),
+        GrepTool(),
+        GlobTool(),
         ExecTool(),
         ProcessTool(),
         WebFetchTool(),
