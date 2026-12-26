@@ -1209,6 +1209,14 @@ class TestGrepTool:
         assert result.output == _truncated(NEEDLE_LINES[:shown], shown)
         assert result.data == {"count": shown, "truncated": True}
 
+    def test_the_output_cap_keeps_the_truncation_note(self, search_tree) -> None:
+        (search_tree / "wide.txt").write_text(("needle".ljust(600, "x") + "\n") * 300, encoding="utf-8")
+        result = asyncio.run(GrepTool().execute(pattern="needle", path="wide.txt"))
+        content = result.to_model_content()
+        assert _within_the_cap(content)
+        assert HEAD_NOTICE.search(content)
+        assert content.endswith("[Results truncated at 100. Narrow the pattern or path, or raise limit.]")
+
     @pytest.mark.parametrize("length", [600, 100_000])  # the longer one overruns a 64 KiB line buffer
     def test_cuts_long_lines(self, search_tree, length) -> None:
         (search_tree / "long.txt").write_text("needle".ljust(length, "x") + "\n", encoding="utf-8")

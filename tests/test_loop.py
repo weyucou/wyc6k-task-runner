@@ -503,6 +503,15 @@ class TestBeforeToolCall:
         assert tool_result.content == "Error: recording is paused"
 
     @pytest.mark.asyncio
+    async def test_a_long_rejection_reason_is_capped(self, registry: ToolRegistry) -> None:
+        async def reject(_call: ToolCall) -> str | None:
+            return "x" * (2 * TOOL_OUTPUT_MAX_BYTES)
+
+        tool_result = await _run_one_call(registry, "recording", {"path": "a"}, before_tool_call=reject)
+
+        assert len(tool_result.content.encode()) <= TOOL_OUTPUT_MAX_BYTES
+
+    @pytest.mark.asyncio
     async def test_call_runs_when_the_hook_returns_none(self, registry: ToolRegistry, recording: RecordingTool) -> None:
         async def allow(_call: ToolCall) -> str | None:
             return None

@@ -162,7 +162,7 @@ async def run_tool_loop(
                     is_error = result.is_error
                 else:
                     logger.warning("Rejected tool call %s: %s", tool_call.name, reason)
-                    tool_output = f"Error: {reason}"
+                    tool_output = cap_head(f"Error: {reason}", name="error")
                     is_error = True
             except Exception as e:
                 logger.exception("Tool execution failed: %s", tool_call.name)

@@ -543,7 +543,8 @@ async def _run_ripgrep(args: list[str], take: Callable[[str], str | None], limit
         )
     truncated = len(results) > limit
     if truncated:
-        output += f"\n\n[Results truncated at {limit}. Narrow the pattern or path, or raise limit.]"
+        note = f"\n\n[Results truncated at {limit}. Narrow the pattern or path, or raise limit.]"
+        output = cap_head(output, name="search", reserve=note) + note  # so the output cap never cuts the note
     return ToolResult.success(output or empty, data={"count": min(len(results), limit), "truncated": truncated})
 
 

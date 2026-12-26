@@ -1,6 +1,8 @@
 # Copyright (c) 2026 MNKT
 """Tests for the tool output cap (`marvin/tools/truncate.py`)."""
 
+import errno
+import io
 import re
 import runpy
 import stat
@@ -233,6 +235,39 @@ class TestCapHead:
             capped = cap_head(numbered(10_000), max_lines=100, max_bytes=2000)
         assert measure(capped)[0] <= 100
         assert capped.endswith("bytes). Full output could not be saved]")
+
+
+class _FullDisk(io.BytesIO):
+    """A spill file whose disk is full."""
+
+    def write(self, data) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+@pytest.fixture
+def full_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every spill file is created, then fails on its first write."""
+    open_spill = truncate.SpillDir.open
+
+    def open_full(self: truncate.SpillDir, name: str) -> tuple[Path, io.BytesIO]:
+        path, file = open_spill(self, name)
+        file.close()
+        return path, _FullDisk()
+
+    monkeypatch.setattr(truncate.SpillDir, "open", open_full)
+
+
+@pytest.mark.usefixtures("full_disk")
+class TestFailedWrite:
+    def test_cap_head_deletes_the_partial_file(self, spill_root: Path) -> None:
+        assert "Full output could not be saved" in cap_head(numbered(10_000))
+        assert [path for path in spill_root.rglob("*") if path.is_file()] == []
+
+    def test_output_capture_deletes_the_partial_file(self, spill_root: Path) -> None:
+        with captured(numbered(10_000).encode()) as capture:
+            assert "Full output could not be saved" in capture.render()
+        assert capture.path is None
+        assert [path for path in spill_root.rglob("*") if path.is_file()] == []
 
 
 class TestOutputCapture:

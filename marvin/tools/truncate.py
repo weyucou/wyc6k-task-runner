@@ -134,14 +134,23 @@ def _safe_name(name: str) -> str:
 
 def _spill_text(name: str, text: str) -> Path | None:
     """Save `text` to a new spill file; None, logged, when that fails."""
+    path = None
     try:
         path, file = _SPILL_DIR.open(name)
         with file:
             file.write(_encode(text))
     except OSError:
         logger.warning("Could not save the full %s output to a spill file", name, exc_info=True)
+        _delete_partial(path)
         return None
     return path
+
+
+def _delete_partial(path: Path | None) -> None:
+    """Delete an incomplete spill file, so that it does not keep a full disk full."""
+    if path is not None:
+        with contextlib.suppress(OSError):
+            path.unlink()
 
 
 def _saved(path: Path | None) -> str:
@@ -310,4 +319,5 @@ class OutputCapture:
             with contextlib.suppress(OSError):  # closing flushes what the failed write left buffered
                 self._file.close()
             self._file = None
+            _delete_partial(self.path)
             self.path = None
