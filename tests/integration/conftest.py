@@ -3,9 +3,9 @@
 
 Every AWS service is backed by **moto** (`mock_aws`) — in-process, no Docker
 daemon, no network (Testing Policy → AWS Service Mocking). GitHub operations run
-through a recording `gh` stub placed on `PATH`, and the clone step reads a local
-bare repository (`fake_remote`, tests/conftest.py), so no live repository, token
-or network access is needed either.
+through a recording `gh` stub placed on `PATH`, and the clone and branch steps
+read a local bare repository (`fake_remote`, tests/conftest.py), so no live
+repository, token or network access is needed either.
 """
 
 import json
@@ -52,7 +52,16 @@ TASK_DEFINITION_FAMILY = f"wyc6k-agent-worker-{STAGE}"
 AGENT_WORKER_IMAGE = "123456789012.dkr.ecr.us-west-2.amazonaws.com/weyucou/agent-worker:latest"
 
 SANDBOX_ISSUE_URL = "https://github.com/weyucou/wyc6k-sandbox/issues/42"
+SANDBOX_ISSUE_TITLE = "Sandbox task"
+SANDBOX_WORK_BRANCH = "feature/42-sandbox-task"  # what the branch step names issue 42's develop branch
 SANDBOX_PR_URL = "https://github.com/weyucou/wyc6k-sandbox/pull/123"
+SANDBOX_PR_HEAD = "feature/42-implement"  # PR 123's head, the branch a review of issue 42 runs on
+# `gh issue view 42 --json closedByPullRequestsReferences`: PR 123 closes issue 42.
+SANDBOX_CLOSING_PRS = {
+    "closedByPullRequestsReferences": [
+        {"number": 123, "url": SANDBOX_PR_URL, "repository": {"name": PROJECT_REPO, "owner": {"login": "weyucou"}}}
+    ]
+}
 GITHUB_TOKEN_SECRET_ID = f"wyc6k/{STAGE}/{CUSTOMER_ID}/github-token"
 GITHUB_TOKEN_VALUE = "sandbox-github-token-not-a-real-credential"
 
@@ -62,14 +71,17 @@ PROJECT_GOALS = "# wyc6k-sandbox\n\nSandbox project used by the pipeline integra
 
 # `gh` stand-in: records every invocation — arguments plus the token it was
 # handed — as one JSON object per line, and answers the read-back commands the
-# runtime relies on: `api user` (the clone's git identity), `pr create` and
-# `issue view` (the agent tools).
+# runtime relies on: `api user` (the clone's git identity), `issue view --json`,
+# `pr view --json state` and `pr checkout` (the branch step; PR 123 is open and
+# closes issue 42, and checking it out switches to its head), and `pr create`
+# and `issue view` (the agent tools).
 _GH_STUB_SOURCE = '''#!{python}
 """Recording stand-in for the `gh` CLI."""
 
 import json
 import os
 import pathlib
+import subprocess
 import sys
 
 argv = sys.argv[1:]
@@ -79,8 +91,16 @@ with pathlib.Path({record_path!r}).open("a", encoding="utf-8") as handle:
 
 if argv[:2] == ["pr", "create"]:
     sys.stdout.write({pr_url!r} + "\\n")
+elif argv[:2] == ["issue", "view"] and argv[-2:] == ["--json", "title"]:
+    sys.stdout.write(json.dumps(dict(title={issue_title!r})) + "\\n")
+elif argv[:2] == ["issue", "view"] and argv[-2:] == ["--json", "closedByPullRequestsReferences"]:
+    sys.stdout.write({closing_prs!r} + "\\n")
 elif argv[:2] == ["issue", "view"]:
-    sys.stdout.write("title:\\tSandbox task\\n")
+    sys.stdout.write("title:\\t" + {issue_title!r} + "\\n")
+elif argv[:2] == ["pr", "view"] and argv[-2:] == ["--json", "state"]:
+    sys.stdout.write(json.dumps(dict(state="OPEN")) + "\\n")
+elif argv[:2] == ["pr", "checkout"]:
+    subprocess.run(["git", "switch", {pr_head!r}], check=True)
 elif argv[:2] == ["api", "user"]:
     sys.stdout.write(json.dumps(dict(login="sandbox-bot", id=1234)) + "\\n")
 '''
@@ -292,6 +312,9 @@ def gh_cli(tmp_path, monkeypatch) -> Iterator[GhRecorder]:
             python=sys.executable,
             record_path=str(record_path),
             pr_url=SANDBOX_PR_URL,
+            issue_title=SANDBOX_ISSUE_TITLE,
+            closing_prs=json.dumps(SANDBOX_CLOSING_PRS),
+            pr_head=SANDBOX_PR_HEAD,
         ),
         encoding="utf-8",
     )
@@ -305,8 +328,9 @@ def gh_cli(tmp_path, monkeypatch) -> Iterator[GhRecorder]:
 
 @pytest.fixture
 def sandbox_remote(fake_remote) -> FakeRemote:
-    """Serve the sandbox repository for the runtime's clone step."""
+    """Serve the sandbox repository, with PR 123's head branch, for the runtime's clone and branch steps."""
     fake_remote.add(SANDBOX_REPOSITORY)
+    fake_remote.add_branch(SANDBOX_REPOSITORY, SANDBOX_PR_HEAD)
     return fake_remote
 
 
