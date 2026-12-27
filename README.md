@@ -262,6 +262,14 @@ Not enforced:
 - DNS rebinding: the URL check resolves the host, then the HTTP client resolves it again to connect.
 - Tool output is not redacted.
 
+### Step limit
+
+After the envelope's `max_tool_iterations` LLM calls (`1..200`, default 10) without a final answer, the loop (`marvin/loop.py`) makes one more call, for a hand-off summary:
+
+- It appends `STEP_LIMIT_PROMPT`, which asks for the completed work, the remaining work and the state of the workspace (branches, uncommitted changes, open PRs).
+- It keeps the tool definitions and sets tool choice to none, so the model replies in text. Ollama has no tool choice, so it is sent no tools. A tool call in the reply is not run.
+- The run fails with `step_limit`: `entrypoint.py` exits `1` and writes the hand-off to the memory entry as the partial output.
+
 ### Required Environment Variables
 
 | Variable | Required By | Description |

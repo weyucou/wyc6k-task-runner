@@ -76,6 +76,7 @@ async def process_envelope(envelope: TaskEnvelope, api_key: str | None) -> dict[
             envelope.task_prompt(),
             conversation_history=messages,
             enable_tools=envelope.enable_tools,
+            max_tool_iterations=envelope.max_tool_iterations,
         )
     finally:
         stop_background_processes()  # the worker is long-lived: sessions must not outlive their task
