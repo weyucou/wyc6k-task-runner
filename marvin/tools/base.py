@@ -30,7 +30,7 @@ class ToolResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to dictionary for serialization."""
-        result = {
+        result: dict[str, Any] = {
             "status": self.status.value,
             "output": self.output,
         }

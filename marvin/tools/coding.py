@@ -16,7 +16,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path, PurePosixPath
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, Literal
 from urllib.request import Request, urlopen
 
 from marvin.tools.base import BaseTool, ToolParameter, ToolResult, ToolStatus
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 try:
-    from playwright.async_api import async_playwright  # noqa: PLC0415
+    from playwright.async_api import async_playwright  # noqa: PLC0415  # pyright: ignore[reportMissingImports]  -- optional extra, not a declared dependency
 except ImportError:
     async_playwright = None  # type: ignore[assignment]
 
@@ -1049,6 +1049,9 @@ class SessionsSendTool(BaseTool):
             return ToolResult.from_error(f"Failed to send message: {exc}")
 
 
+ImageMediaType = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
+
+
 class ImageTool(BaseTool):
     """Analyze an image using a vision-capable LLM."""
 
@@ -1098,7 +1101,7 @@ class ImageTool(BaseTool):
         except Exception as exc:  # noqa: BLE001
             return ToolResult.from_error(f"Image analysis failed: {exc}")
 
-    async def _load_image(self, source: str) -> tuple[str, str]:
+    async def _load_image(self, source: str) -> tuple[str, ImageMediaType]:
         """Load image as base64 and detect media type."""
         if source.startswith(("http://", "https://")):
             loop = asyncio.get_event_loop()
@@ -1108,6 +1111,7 @@ class ImageTool(BaseTool):
 
         encoded = base64.b64encode(raw).decode()
         # Detect media type from magic bytes
+        media_type: ImageMediaType
         if raw[:4] == b"\x89PNG":
             media_type = "image/png"
         elif raw[:2] == b"\xff\xd8":
@@ -1125,29 +1129,30 @@ class ImageTool(BaseTool):
         with safe_urlopen(req, timeout=30) as resp:
             return resp.read()
 
-    def _call_vision(self, api_key: str, image_data: str, media_type: str, prompt: str) -> str:
+    def _call_vision(self, api_key: str, image_data: str, media_type: ImageMediaType, prompt: str) -> str:
         import anthropic  # noqa: PLC0415
 
         client = anthropic.Anthropic(api_key=api_key)
+        messages: list[anthropic.types.MessageParam] = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": image_data,
+                        },
+                    },
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ]
         message = client.messages.create(
             model="claude-sonnet-4-6",
             max_tokens=1024,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": image_data,
-                            },
-                        },
-                        {"type": "text", "text": prompt},
-                    ],
-                }
-            ],
+            messages=messages,
         )
         return "".join(block.text for block in message.content if block.type == "text")
 
