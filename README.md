@@ -30,6 +30,8 @@ python -m marvin
 
 Runs real tasks in the production agent-worker image and `entrypoint.py`, launched with `TASK_ENVELOPE_JSON` exactly as ECS does. The launcher (`python -m marvin.launchers`) polls SQS and runs `docker run --rm -e TASK_ENVELOPE_JSON ... weyucou/agent-worker:local` per envelope, the local equivalent of `ecs:RunTask`. It deletes the SQS message only when the container exits `0`, which `entrypoint.py` does only when the run succeeded. Exit `1` (the run failed: `llm_error`, `step_limit`, `output_limit` or an exception) or `2` (setup failure) leaves it for redelivery (or the DLQ).
 
+The envelope's `max_tool_iterations` must be `1..200` (default 10; [step limit](ARCHITECTURE.md#agentrunner)). For a value outside it, the launcher logs the error and starts no container, and `entrypoint.py` exits `2`.
+
 ### Setup and run on Ubuntu Linux
 
 Only step 1 is Ubuntu-specific; steps 2–5 work on any OS with Docker Engine, the compose plugin and AWS CLI v2. Steps 2–5 were tested end to end on Ubuntu 24.04 LTS; step 1 uses the commands from the official Docker, uv and AWS CLI install guides.

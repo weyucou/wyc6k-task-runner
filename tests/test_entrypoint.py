@@ -192,6 +192,13 @@ class TestMainExitCodes:
         assert {tuple(error["loc"]) for error in failure["errors"]} == {("repository",)}
         workspace_clone.assert_not_called()
 
+    def test_step_limit_above_bound_returns_2_naming_the_field(self, monkeypatch, capsys, workspace_clone) -> None:
+        monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict(max_tool_iterations=201)))
+        assert entrypoint.main() == 2
+        [failure] = [line for line in _log_lines(capsys) if line["event"] == "Failed to parse task envelope"]
+        assert {tuple(error["loc"]) for error in failure["errors"]} == {("max_tool_iterations",)}
+        workspace_clone.assert_not_called()
+
     def test_clone_failure_returns_2(self, monkeypatch, capsys, workspace_clone, workspace_branch) -> None:
         monkeypatch.setenv("TASK_ENVELOPE_JSON", json.dumps(_make_envelope_dict()))
         workspace_clone.side_effect = WorkspaceError("git clone failed: repository not found")

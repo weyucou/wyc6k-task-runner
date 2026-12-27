@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
 from marvin.llm.base import BaseLLMClient, LLMMessage, LLMResponse, StopReason, ToolCall
 from marvin.tools import ToolRegistry
 
@@ -76,7 +77,7 @@ async def run_tool_loop(
     system_prompt: str | None = None,
     temperature: float = 0.7,
     max_tokens: int = 4096,
-    max_iterations: int = 10,
+    max_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS,
     before_tool_call: BeforeToolCall | None = None,
 ) -> LoopResult:
     """Generate a response with automatic tool execution.

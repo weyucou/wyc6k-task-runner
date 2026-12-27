@@ -5,6 +5,7 @@ import logging
 from typing import Any
 
 from marvin.context import CustomerContextBundle
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
 from marvin.llm import LLMMessage, StopReason
 from marvin.llm.factory import create_client_from_agent_config
 from marvin.loop import BeforeToolCall, LoopResult, run_tool_loop
@@ -145,7 +146,7 @@ class AgentRunner:
         system_prompt: str | None = None,
         enable_tools: bool = True,
         tool_names: list[str] | None = None,
-        max_tool_iterations: int = 10,
+        max_tool_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS,
     ) -> LoopResult:
         """Run a conversation with the agent.
 

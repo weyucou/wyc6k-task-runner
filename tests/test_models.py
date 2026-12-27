@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS, MAX_TOOL_ITERATIONS_LIMIT
 from marvin.models import AgentConfig, LLMProvider, TaskEnvelope, ToolProfile
 
 # Spec examples (weyucou/wyc6k-spec docs/architecture.md §TaskEnvelope), committed verbatim.
@@ -154,6 +155,7 @@ class TestSpecExamples:
         assert envelope.agent.model_name == "anthropic.claude-opus-5-5"
         assert envelope.agent.tool_profile == ToolProfile.CODING
         assert envelope.agent.max_tokens == 16000
+        assert envelope.max_tool_iterations == 50
         assert envelope.anthropic_api_key_secret_id is None
         assert envelope.user_message == ""
 
@@ -165,7 +167,7 @@ class TestSpecExamples:
         assert envelope.agent.max_tokens == 4096
         assert envelope.agent.tools_allow == []
         assert envelope.agent.tools_deny == []
-        assert envelope.max_tool_iterations == 10
+        assert envelope.max_tool_iterations == DEFAULT_MAX_TOOL_ITERATIONS == 10
         assert envelope.anthropic_api_key_secret_id == "weyucou/agent/acme-corp/anthropic"
         assert envelope.user_message == "Focus the review on error handling and test coverage."
 
@@ -225,6 +227,13 @@ class TestTaskEnvelopeValidation:
                 id="missing-provider",
             ),
             pytest.param(_envelope_dict(agent={**AGENT, "api_key": "sk-ant-x"}), ("agent",), id="agent-api-key"),
+            pytest.param(_envelope_dict(max_tool_iterations=0), ("max_tool_iterations",), id="zero-step-limit"),
+            pytest.param(_envelope_dict(max_tool_iterations=-1), ("max_tool_iterations",), id="negative-step-limit"),
+            pytest.param(
+                _envelope_dict(max_tool_iterations=MAX_TOOL_ITERATIONS_LIMIT + 1),
+                ("max_tool_iterations",),
+                id="step-limit-above-bound",
+            ),
         ],
     )
     def test_invalid_field_named_in_error(self, data, loc) -> None:
@@ -248,6 +257,15 @@ class TestTaskEnvelopeValidation:
     def test_repository_name_with_dots_accepted(self, repository) -> None:
         envelope_dict = _envelope_dict(repository=repository, issue_url=f"https://github.com/{repository}/issues/42")
         assert TaskEnvelope.model_validate(envelope_dict).repository == repository
+
+    @pytest.mark.parametrize("max_tool_iterations", [1, MAX_TOOL_ITERATIONS_LIMIT])
+    def test_max_tool_iterations_bounds_accepted(self, max_tool_iterations) -> None:
+        envelope = TaskEnvelope.model_validate(_envelope_dict(max_tool_iterations=max_tool_iterations))
+        assert envelope.max_tool_iterations == max_tool_iterations
+
+    def test_max_tool_iterations_limit_is_spec_bound(self) -> None:
+        # Pinned: the spec owns the bound (wyc6k-spec ADR-009), so it changes there first.
+        assert MAX_TOOL_ITERATIONS_LIMIT == 200
 
     def test_agent_api_key_rejected(self) -> None:
         with pytest.raises(ValidationError) as exc_info:
@@ -273,7 +291,7 @@ class TestTaskEnvelopeValidation:
     def test_optional_fields_default(self) -> None:
         envelope = TaskEnvelope.model_validate(_envelope_dict())
         assert envelope.duration_hint_seconds == 3600
-        assert envelope.max_tool_iterations == 10
+        assert envelope.max_tool_iterations == DEFAULT_MAX_TOOL_ITERATIONS == 10
         assert envelope.github_token_secret_id is None
         assert envelope.anthropic_api_key_secret_id is None
         assert envelope.user_message == ""
