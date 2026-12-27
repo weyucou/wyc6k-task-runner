@@ -30,6 +30,8 @@ python -m marvin
 
 Runs real tasks in the production agent-worker image and `entrypoint.py`, launched with `TASK_ENVELOPE_JSON` exactly as ECS does. The launcher (`python -m marvin.launchers`) polls SQS and runs `docker run --rm -e TASK_ENVELOPE_JSON ... weyucou/agent-worker:local` per envelope, the local equivalent of `ecs:RunTask`. It deletes the SQS message only when the container exits `0`, which `entrypoint.py` does only when the run succeeded. Exit `1` (the run failed: `llm_error`, `step_limit`, `output_limit` or an exception) or `2` (setup failure) leaves it for redelivery (or the DLQ).
 
+The envelope's `max_tool_iterations` must be `1..200` (default 10; [step limit](ARCHITECTURE.md#agentrunner)). For a value outside it, the launcher logs the error and starts no container, and `entrypoint.py` exits `2`.
+
 ### Setup and run on Ubuntu Linux
 
 Only step 1 is Ubuntu-specific; steps 2–5 work on any OS with Docker Engine, the compose plugin and AWS CLI v2. Steps 2–5 were tested end to end on Ubuntu 24.04 LTS; step 1 uses the commands from the official Docker, uv and AWS CLI install guides.
@@ -178,6 +180,19 @@ Ctrl-C stops this launcher **and interrupts the running agent**. The terminal se
 
 The docker backend always forwards `TASK_ENVELOPE_JSON` and `CUSTOMER_ID`, plus these when set: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, `AWS_DEFAULT_REGION`, `S3_ENDPOINT_URL`, `SECRETS_MANAGER_ENDPOINT_URL`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, `ENVIRONMENT` (`marvin/launchers/docker.py`).
 
+### LLM retry settings
+
+The agent worker reads these. It retries an LLM call only on a transient error (overload, rate limit, dropped connection); see [ARCHITECTURE.md](ARCHITECTURE.md#errors-and-retries).
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `LLM_MAX_RETRIES` | `4` | Retries per LLM call; `0` turns them off |
+| `LLM_RETRY_BASE_DELAY_SECONDS` | `2` | Delay before the first retry; doubles with each retry |
+| `LLM_RETRY_MAX_DELAY_SECONDS` | `10` | Cap on that delay |
+| `LLM_RETRY_AFTER_MAX_SECONDS` | `60` | Longest server-requested delay (`retry-after`) to wait for; a longer one fails the call |
+
+The docker launcher forwards them only when `DOCKER_ENV_PASSTHROUGH` names them.
+
 ## Requirements
 
 - Python 3.14
@@ -190,14 +205,28 @@ Install commands for Ubuntu: [Setup and run on Ubuntu Linux](#setup-and-run-on-u
 
 ## Available Tools
 
-All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered via `register_builtin_tools()`.
+All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered via `register_builtin_tools()`. `REGISTERED_TOOLS` in `tests/test_tools.py` pins the registered names: update it and these tables together.
+
+### Tool output cap
+
+Every tool result the model sees is capped at `MARVIN_TOOL_OUTPUT_MAX_LINES` lines (default 2,000) and `MARVIN_TOOL_OUTPUT_MAX_BYTES` UTF-8 bytes (default 51,200), notice included (`marvin/tools/truncate.py`). Set them in the agent-worker's environment: the ECS task definition, or `DOCKER_ENV_PASSTHROUGH` for the docker launcher. Over the cap:
+
+- `read` keeps the head and ends with `[Showing lines A-B of N. Use offset=B+1 to continue.]`. It reads line by line, and lines over 2,000 characters are cut.
+- `exec` and `process` keep the tail, in bounded memory. stdout and stderr come back as one stream.
+- Every other tool keeps the head. `web_fetch` and `browser_fetch` read at most 5 MiB of a response body.
+
+The notice states how much is shown and how much exists, for example `[Showing last 1997 of 100000 lines (11983 of 588895 bytes). Full output saved to /tmp/marvin-spill-3fed2bnc/exec-1.log]` after `exec` runs `seq 1 100000`. Spill files go to a per-run directory (`$TMPDIR/marvin-spill-*`, owner-only) that is created on first use and deleted when the run ends; `read` has no spill file, since the file is already on disk. A failed call's `Error:` message stays last: it keeps up to half of the cap, and the output is cut to the room left.
 
 ### Core Tools (`marvin/tools/builtin.py`)
 
 | Tool | Name | Description |
 |------|------|-------------|
 | `DateTimeTool` | `get_datetime` | Current date/time in any timezone |
-| `CalculatorTool` | `calculator` | Safe arithmetic expression evaluator |
+| `CalculatorTool` | `calculator` | Arithmetic (`+ - * / // % **`) parsed with `ast`; input length, exponents and result size are capped |
+| `WebSearchTool` | `web_search` | Web search via [zaatar-search-api](https://github.com/monkut/zaatar-search-api) (`ZAATAR_SEARCH_API_URL`) |
+| `BrowserTool` | `browser_fetch` | Fetch a web page's raw content |
+| `MemoryStoreTool` | `memory_store` | Store a value under a key for the rest of the run |
+| `MemoryRetrieveTool` | `memory_retrieve` | Read a value `memory_store` stored in the same run |
 | `MemorySearchTool` | `memory_search` | Returns empty in stateless mode |
 
 ### Coding Tools (`marvin/tools/coding.py`)
@@ -207,17 +236,14 @@ All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered vi
 | `ReadTool` | `read` | No | Read file contents with optional line range |
 | `WriteTool` | `write` | Yes | Write/overwrite a file |
 | `EditTool` | `edit` | Yes | Targeted unique-string replacement in a file |
-| `ApplyPatchTool` | `apply_patch` | Yes | Apply a unified diff patch via the `patch` CLI |
+| `ApplyPatchTool` | `apply_patch` | Yes | Apply a unified diff via the `patch` CLI (`patch -p1` in the working directory) |
 | `GrepTool` | `grep` | No | Search file contents by regular expression via ripgrep; `path:line: text` per match |
 | `GlobTool` | `glob` | No | Find files by glob pattern via ripgrep |
 | `ExecTool` | `exec` | Yes | Run shell commands (includes `gh` CLI for GitHub) |
 | `ProcessTool` | `process` | Yes | Manage long-running background shell sessions |
 | `WebFetchTool` | `web_fetch` | No | Fetch URL content as plain text |
-| `RealWebSearchTool` | `web_search` | No | Search via Brave Search API |
-| `SessionsSpawnTool` | `sessions_spawn` | Yes | Spawn a Claude CLI sub-agent session |
-| `SessionsSendTool` | `sessions_send` | Yes | Send a prompt to a Claude CLI sub-agent |
-| `ImageTool` | `image` | No | Analyze images via Claude vision |
-| `BrowserTool` | `browser` | Yes | Browser automation via Playwright |
+| `GitHubIssueTool` | `github_issue` | No | View, comment on, label or close an issue via `gh` |
+| `GitHubPRTool` | `github_pr` | No | Create, view or update a pull request via `gh` |
 
 `grep` and `glob` run `rg` with a 30 s timeout and return up to `limit` results (default 100), noting when they cut the list; `grep` cuts lines at 500 characters. Both skip `.git` and whatever `.gitignore` excludes, even when `include` or the glob names it; hidden files are included.
 
@@ -228,7 +254,7 @@ An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, min
 | Profile | Tools |
 |---------|-------|
 | `minimal` | None |
-| `coding` | `apply_patch`, `askcc_run`, `browser_fetch`, `edit`, `exec`, `github_issue`, `github_pr`, `glob`, `grep`, `image`, `memory_retrieve`, `memory_search`, `memory_store`, `process`, `read`, `sessions_send`, `sessions_spawn`, `web_fetch`, `web_search`, `write` |
+| `coding` | `apply_patch`, `browser_fetch`, `edit`, `exec`, `github_issue`, `github_pr`, `glob`, `grep`, `memory_retrieve`, `memory_search`, `memory_store`, `process`, `read`, `web_fetch`, `web_search`, `write` |
 | `messaging` | None. It matches names starting with `send`, `message`, `notify`, `email`, `slack` or `telegram`; no registered tool has one |
 | `full` (default) | All registered tools |
 
@@ -240,15 +266,22 @@ An agent's allowed tools are its `tool_profile`'s tools, plus `tools_allow`, min
 - **Tool calls**: `ToolPolicy` (`marvin/tools/policy.py`), the `before_tool_call` hook of `run_tool_loop()`, rejects a call to any other tool. The tool does not run; the model receives `Error: Tool '<name>' is not available to this agent (profile: <profile>). Available tools: <names>.`
 - **Caller hook**: `AgentRunner(before_tool_call=...)` runs next, for allowed calls only. A returned string rejects the call; the model receives `Error: <reason>`.
 - **`require_approval`**: every run is unattended, so nobody can approve a call. An allowed tool marked `require_approval` runs, and each call is logged: `auto-approved <name> (unattended run)`. To keep an agent from using such a tool, list it in `tools_deny`.
-- **URLs**: `web_fetch`, `browser_fetch` and `image` (http(s) sources) open URLs through `safe_urlopen` (`marvin/tools/urls.py`). It accepts `http` and `https` only, and refuses a host that resolves to a loopback, link-local (`169.254.0.0/16`, which holds EC2 IMDS and ECS task metadata; `fe80::/10`) or unspecified address, or to `fd00:ec2::254` (IMDS over IPv6). It checks each redirect target the same way. `browser` checks its `url` before navigating. Private (RFC 1918) addresses are allowed.
+- **URLs**: `web_fetch` and `browser_fetch` open URLs through `safe_urlopen` (`marvin/tools/urls.py`). It accepts `http` and `https` only, and refuses a host that resolves to a loopback, link-local (`169.254.0.0/16`, which holds EC2 IMDS and ECS task metadata; `fe80::/10`) or unspecified address, or to `fd00:ec2::254` (IMDS over IPv6). It checks each redirect target the same way. Private (RFC 1918) addresses are allowed.
 
 Not enforced:
 
-- `exec` and `process` run any command as root (the agent-worker image sets no `USER`), with the worker's full environment, including `GITHUB_TOKEN` and AWS credentials. They reach any address, metadata endpoints included. The CLIs that `sessions_spawn` and `askcc_run` start run the same way.
-- No path restriction: file tools read and write, `grep` and `glob` search, and `image` reads, any path the process can.
+- `exec` and `process` run any command as root (the agent-worker image sets no `USER`), with the worker's full environment, including `GITHUB_TOKEN` and AWS credentials. They reach any address, metadata endpoints included.
+- No path restriction: file tools read and write, and `grep` and `glob` search, any path the process can.
 - DNS rebinding: the URL check resolves the host, then the HTTP client resolves it again to connect.
-- `browser`: Chromium follows redirects and loads subresources without the check.
 - Tool output is not redacted.
+
+### Step limit
+
+After the envelope's `max_tool_iterations` LLM calls (`1..200`, default 10; a [retry](#llm-retry-settings) does not count) without a final answer, the loop (`marvin/loop.py`) makes one more call, for a hand-off summary:
+
+- It appends `STEP_LIMIT_PROMPT`, which asks for the completed work, the remaining work and the state of the workspace (branches, uncommitted changes, open PRs).
+- It keeps the tool definitions and sets tool choice to none, so the model replies in text. Ollama has no tool choice, so it is sent no tools. A tool call in the reply is not run.
+- The run fails with `step_limit`: `entrypoint.py` exits `1` and writes the hand-off to the memory entry as the partial output.
 
 ### Required Environment Variables
 
@@ -257,15 +290,29 @@ Not enforced:
 | `SQS_QUEUE_URL` | worker | SQS queue URL to poll for tasks |
 | `SQS_WAIT_TIME_SECONDS` | worker | Long-poll wait per receive call (default `20`) |
 | `ZAATAR_SEARCH_API_URL` | `web_search` | Base URL of a deployed [zaatar-search-api](https://github.com/monkut/zaatar-search-api) instance (e.g. `http://localhost:5000`) |
-| `ANTHROPIC_API_KEY` | `image` | Anthropic API key for vision analysis |
+| `GITHUB_TOKEN` | `github_issue`, `github_pr` | Used when the envelope has no `github_token_secret_id` |
+| `ANTHROPIC_API_KEY` | `anthropic` provider | Used when the envelope has no `anthropic_api_key_secret_id`; ignored for other providers, whose SDKs read their own environment variables |
+| `MEMORY_RECENT_ENTRIES` | context | Newest memory files read from S3 per task (default `7`) |
+| `MEMORY_CONTEXT_MAX_CHARS` | context | Character budget for `MEMORY.md` plus the recent memory entries in the system prompt (default `20000`) |
+| `MARVIN_TOOL_OUTPUT_MAX_LINES` | all tools | Most lines of a tool result the model sees (default `2000`, min `10`). See [Tool output cap](#tool-output-cap) |
+| `MARVIN_TOOL_OUTPUT_MAX_BYTES` | all tools | Most UTF-8 bytes of a tool result the model sees (default `51200`, min `1024`). A bad value fails at startup |
 
-### Optional Runtime Dependencies
+### Runtime CLIs
 
-| Dependency | Required By | Install |
-|------------|-------------|---------|
-| `playwright` + Chromium | `browser` | `pip install playwright && playwright install chromium` |
-| `claude` CLI | `sessions_spawn`, `sessions_send` | Install from [Claude Code](https://claude.ai/code) |
-| ripgrep (`rg`) | `grep`, `glob` | In the agent-worker image; locally `sudo apt install ripgrep` |
+The agent-worker image (`Dockerfile`) installs the CLIs the tools shell out to:
+
+| CLI | Used by |
+|-----|---------|
+| `patch` | `apply_patch` |
+| `gh` | `github_issue`, `github_pr` |
+| `git` | `exec` (repository operations) |
+| ripgrep (`rg`) | `grep`, `glob`; locally `sudo apt install ripgrep` |
+
+Smoke check after building the image:
+
+```bash
+docker run --rm --entrypoint sh weyucou/agent-worker:local -c 'patch --version && gh --version && git --version && rg --version'
+```
 
 ## Development
 

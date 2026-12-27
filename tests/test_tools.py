@@ -2,25 +2,25 @@
 """Tests for marvin tool validation and execution."""
 
 import asyncio
-import base64
 import http.client
 import inspect
 import io
 import os
+import shutil
 import tempfile
 import threading
 import time
+import tracemalloc
 import urllib.error
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import anthropic
 import httpx
 import pytest
 
-from marvin.tools import coding
+from marvin.settings import TOOL_OUTPUT_MAX_BYTES, TOOL_OUTPUT_MAX_LINES
+from marvin.tools import coding, truncate
 from marvin.tools.base import ToolResult, ToolStatus
 from marvin.tools.builtin import (
     BrowserTool,
@@ -28,24 +28,26 @@ from marvin.tools.builtin import (
     DateTimeTool,
     MemorySearchTool,
     WebSearchTool,
+    register_builtin_tools,
 )
 from marvin.tools.coding import (
     _BACKGROUND_PROCESSES,
-    AskccRunTool,
-    BrowserAutomationTool,
+    ApplyPatchTool,
     EditTool,
     ExecTool,
     GitHubIssueTool,
     GitHubPRTool,
     GlobTool,
     GrepTool,
-    ImageTool,
     ProcessTool,
     ReadTool,
+    WebFetchTool,
     WriteTool,
     register_coding_tools,
 )
 from marvin.tools.registry import ToolRegistry
+from marvin.tools.truncate import FETCH_MAX_BYTES, measure
+from tests.notices import HEAD_NOTICE, TAIL_NOTICE
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -87,6 +89,39 @@ class TestCalculatorToolValidation:
 
     def test_execute_disallowed_chars(self) -> None:
         result = asyncio.run(self.tool.execute(expression="__import__('os')"))
+        assert result.error is not None
+
+
+class TestCalculatorTool:
+    @pytest.mark.parametrize(
+        ("expression", "output"),
+        [("2**10", "1024"), ("7 // 2 + 7 % 4", "6"), ("-3 + +4", "1"), ("2 ** -1", "0.5"), ("(1 + 2) * 3 / 4", "2.25")],
+    )
+    def test_evaluates_arithmetic(self, expression, output) -> None:
+        result = asyncio.run(CalculatorTool().execute(expression=expression))
+        assert result.error is None
+        assert result.output == output
+
+    def test_power_tower_is_refused_without_blocking(self) -> None:
+        start = time.monotonic()
+        result = asyncio.run(CalculatorTool().execute(expression="9**9**9**9"))
+        assert time.monotonic() - start < 1
+        assert "exponent" in result.error
+
+    def test_result_too_long_to_print_is_an_error(self) -> None:
+        # Each factor passes the power limits; the product has ~6000 digits, past Python's int-to-str limit.
+        result = asyncio.run(CalculatorTool().execute(expression="999**1000 * 999**1000"))
+        assert result.error.startswith("Calculation error:")
+
+    def test_long_expression_is_rejected(self) -> None:
+        result = asyncio.run(CalculatorTool().execute(expression="1+" * 100 + "1"))
+        assert "200 characters" in result.error
+
+    @pytest.mark.parametrize(
+        "expression", ["abs(-1)", "x + 1", "'a' * 3", "1 < 2", "True + 1", "1j", "1 << 2", "(1, 2)"]
+    )
+    def test_rejects_anything_but_numbers_and_arithmetic(self, expression) -> None:
+        result = asyncio.run(CalculatorTool().execute(expression=expression))
         assert result.error is not None
 
 
@@ -332,6 +367,11 @@ class TestToolSchemaGeneration:
 # ---- ToolResult ----
 
 
+def _within_the_cap(content: str) -> bool:
+    lines, size = measure(content)
+    return lines <= TOOL_OUTPUT_MAX_LINES and size <= TOOL_OUTPUT_MAX_BYTES
+
+
 class TestToolResult:
     @pytest.mark.parametrize(
         ("result", "content"),
@@ -349,6 +389,38 @@ class TestToolResult:
     def test_is_error(self) -> None:
         assert ToolResult.from_error("boom").is_error
         assert not ToolResult.success("4").is_error
+
+    def test_an_oversized_result_is_capped(self) -> None:
+        content = ToolResult.success("x\n" * 200_000).to_model_content()
+        assert _within_the_cap(content)
+        assert content.startswith("x\nx\n")
+        assert HEAD_NOTICE.fullmatch(content.rsplit("\n", 1)[1])
+
+    def test_an_oversized_error_result_keeps_its_error_after_the_notice(self) -> None:
+        result = ToolResult.from_error("Command exited with code 1.", output="x\n" * 200_000)
+        content = result.to_model_content()
+        assert _within_the_cap(content)
+        *_, notice, blank, error = content.split("\n")
+        assert HEAD_NOTICE.fullmatch(notice)
+        assert (blank, error) == ("", "Error: Command exited with code 1.")
+
+    def test_an_oversized_error_message_is_capped_too(self) -> None:
+        content = ToolResult.from_error("y\n" * 200_000, output="x\n" * 200_000).to_model_content()
+        assert _within_the_cap(content)
+        output, error = content.split("\n\nError: ")
+        assert HEAD_NOTICE.fullmatch(output.rsplit("\n", 1)[1])
+        assert error.startswith("y\ny\n")
+        assert HEAD_NOTICE.fullmatch(error.rsplit("\n", 1)[1])
+
+    def test_an_oversized_error_without_output_is_capped(self) -> None:
+        content = ToolResult.from_error("y\n" * 200_000).to_model_content()
+        assert _within_the_cap(content)
+        assert content.startswith("Error: y\ny\n")
+
+    def test_a_long_error_is_kept_whole_while_everything_fits(self) -> None:
+        error = "e" * (TOOL_OUTPUT_MAX_BYTES * 3 // 4)  # over half the cap
+        result = ToolResult.from_error(error, output="partial")
+        assert result.to_model_content() == f"partial\n\nError: {error}"
 
 
 # ---- ToolRegistry ----
@@ -399,6 +471,64 @@ class TestToolRegistry:
         registry = ToolRegistry()
         register_coding_tools(registry)
         assert registry.get(name).require_approval is False
+
+
+# ---- register_builtin_tools ----
+
+# Every tool the agent is offered. README → Available Tools documents the same set: update both together.
+REGISTERED_TOOLS = {
+    # marvin/tools/builtin.py
+    "get_datetime",
+    "calculator",
+    "web_search",
+    "browser_fetch",
+    "memory_store",
+    "memory_retrieve",
+    "memory_search",
+    # marvin/tools/coding.py
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "grep",
+    "glob",
+    "exec",
+    "process",
+    "web_fetch",
+    "github_issue",
+    "github_pr",
+}
+
+
+class TestRegisterBuiltinTools:
+    def test_registers_exactly_the_documented_tools(self) -> None:
+        registry = ToolRegistry()
+        register_builtin_tools(registry)
+        assert set(registry.list_tools()) == REGISTERED_TOOLS
+        assert isinstance(registry.get("web_search"), WebSearchTool)  # zaatar-search-api
+
+    def test_a_duplicate_tool_name_fails_registration(self) -> None:
+        registry = ToolRegistry()
+        registry.register(WebSearchTool())
+        with pytest.raises(ValueError, match="'web_search' is already registered"):
+            register_builtin_tools(registry)
+
+    def test_memory_retrieve_reads_what_memory_store_wrote(self) -> None:
+        registry = ToolRegistry()
+        register_builtin_tools(registry)
+        stored = asyncio.run(registry.execute("memory_store", {"key": "plan", "value": "ship it"}))
+        retrieved = asyncio.run(registry.execute("memory_retrieve", {"key": "plan"}))
+        assert stored.error is None
+        assert retrieved.error is None
+        assert retrieved.output == "ship it"
+
+    def test_memory_is_scoped_to_one_registry(self) -> None:
+        first, second = ToolRegistry(), ToolRegistry()
+        register_builtin_tools(first)
+        register_builtin_tools(second)
+        asyncio.run(first.execute("memory_store", {"key": "plan", "value": "ship it"}))
+        result = asyncio.run(second.execute("memory_retrieve", {"key": "plan"}))
+        assert result.error == "Key 'plan' not found in memory."
 
 
 # ---- GitHubIssueTool ----
@@ -570,119 +700,6 @@ class TestGitHubPRTool:
         assert "gh exited with code 1" in result.error
 
 
-# ---- AskccRunTool ----
-
-
-class TestAskccRunTool:
-    def setup_method(self) -> None:
-        self.tool = AskccRunTool()
-
-    def test_require_approval_is_true(self) -> None:
-        assert self.tool.require_approval is True
-
-    def test_missing_required_action(self) -> None:
-        is_valid, error = self.tool.validate_params({"issue_url": "https://github.com/o/r/issues/1"})
-        assert not is_valid
-        assert "action" in error
-
-    def test_missing_required_issue_url(self) -> None:
-        is_valid, error = self.tool.validate_params({"action": "prepare"})
-        assert not is_valid
-        assert "issue_url" in error
-
-    def test_invalid_action_enum(self) -> None:
-        is_valid, error = self.tool.validate_params(
-            {"action": "deploy", "issue_url": "https://github.com/o/r/issues/1"}
-        )
-        assert not is_valid
-        assert "must be one of" in error.lower()
-
-    def test_valid_params_each_action(self) -> None:
-        for action in ("prepare", "develop", "review", "diagnose", "explore", "plan"):
-            is_valid, error = self.tool.validate_params(
-                {"action": action, "issue_url": "https://github.com/o/r/issues/1"}
-            )
-            assert is_valid, f"action={action} should be valid, got error: {error}"
-            assert error is None
-
-    def test_missing_askcc_cli_returns_error(self) -> None:
-        with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError):
-            result = asyncio.run(self.tool.execute(action="prepare", issue_url="https://github.com/o/r/issues/1"))
-        assert result.error is not None
-        assert "'askcc' CLI not found" in result.error
-
-    def test_nonzero_exit_returns_error(self) -> None:
-        mock_proc = MagicMock()
-        mock_proc.returncode = 1
-        mock_proc.communicate = AsyncMock(return_value=(b"", b"something went wrong"))
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = asyncio.run(self.tool.execute(action="develop", issue_url="https://github.com/o/r/issues/1"))
-        assert result.error is not None
-        assert "askcc exited with code 1" in result.error
-
-    def test_success(self) -> None:
-        mock_proc = MagicMock()
-        mock_proc.returncode = 0
-        mock_proc.communicate = AsyncMock(return_value=(b"done", b""))
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = asyncio.run(self.tool.execute(action="plan", issue_url="https://github.com/o/r/issues/1"))
-        assert result.error is None
-        assert "done" in result.output
-
-    def test_timeout_terminates_process_and_returns_error(self) -> None:
-        mock_proc = MagicMock()
-        mock_proc.returncode = None
-        mock_proc.communicate = AsyncMock(side_effect=TimeoutError)
-        mock_proc.wait = AsyncMock(return_value=None)
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = asyncio.run(self.tool.execute(action="develop", issue_url="https://github.com/o/r/issues/1"))
-        mock_proc.terminate.assert_called_once()
-        assert result.error is not None
-        assert "timed out" in result.error
-
-    def test_config_timeout_override(self) -> None:
-        custom_timeout = 600
-        mock_proc = MagicMock()
-        mock_proc.returncode = 0
-        mock_proc.communicate = AsyncMock(return_value=(b"ok", b""))
-        with (
-            patch("asyncio.create_subprocess_exec", return_value=mock_proc),
-            patch("asyncio.wait_for", wraps=asyncio.wait_for) as mock_wait,
-        ):
-            asyncio.run(
-                self.tool.execute(
-                    action="review",
-                    issue_url="https://github.com/o/r/issues/1",
-                    config={"timeout": custom_timeout},
-                )
-            )
-        _, kwargs = mock_wait.call_args
-        assert kwargs.get("timeout") == custom_timeout
-
-
-# ---- ImageTool ----
-
-
-class TestImageToolVision:
-    def test_call_vision_returns_text_after_non_text_block(self) -> None:
-        reply = SimpleNamespace(content=[SimpleNamespace(type="thinking"), SimpleNamespace(type="text", text="A cat.")])
-        sdk_create = anthropic.Anthropic(api_key="x").messages.create
-        with patch("anthropic.Anthropic") as client_cls:
-            create = client_cls.return_value.messages.create
-            create.return_value = reply
-            result = ImageTool()._call_vision("key", "aGk=", "image/png", "Describe this image.")
-        assert result == "A cat."
-        inspect.signature(sdk_create).bind(**create.call_args.kwargs)  # request fits the installed SDK
-
-    def test_load_image_reads_a_local_file_under_home(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("HOME", str(tmp_path))
-        raw = b"\x89PNG\r\n\x1a\n" + bytes(8)
-        (tmp_path / "pic.png").write_bytes(raw)
-        encoded, media_type = asyncio.run(ImageTool()._load_image("~/pic.png"))
-        assert base64.b64decode(encoded) == raw
-        assert media_type == "image/png"
-
-
 # ---- File tools: read / write / edit ----
 
 
@@ -691,8 +708,59 @@ class TestFileTools:
         monkeypatch.setenv("HOME", str(tmp_path))
         (tmp_path / "notes.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
         result = asyncio.run(ReadTool().execute(path="~/notes.txt", offset=2, limit=1))
-        assert result.output == "two\n"
-        assert result.data == {"path": "~/notes.txt", "lines_read": 1, "total_lines": 3}
+        # A limit inside the cap gets the offset hint only.
+        assert result.output == "two\n\n[Showing lines 2-2 of 3. Use offset=3 to continue.]"
+        assert result.data == {
+            "path": "~/notes.txt",
+            "lines_read": 1,
+            "total_lines": 3,
+            "next_offset": 3,
+            "truncated": False,
+        }
+
+    def test_read_a_small_file_whole(self, tmp_path) -> None:
+        target = tmp_path / "small.txt"
+        target.write_text("one\ntwo", encoding="utf-8")
+        result = asyncio.run(ReadTool().execute(path=str(target)))
+        assert result.output == "one\ntwo"
+        assert (result.data["next_offset"], result.data["truncated"]) == (None, False)
+
+    @pytest.mark.parametrize("line", ["{n}", "{n:0100}"], ids=["over-the-lines", "over-the-bytes"])
+    def test_read_a_big_file_shows_the_head_and_the_offset_to_continue(self, tmp_path, line) -> None:
+        target = tmp_path / "big.txt"
+        target.write_text("".join(line.format(n=n) + "\n" for n in range(1, 100_001)), encoding="utf-8")
+        result = asyncio.run(ReadTool().execute(path=str(target)))
+        assert _within_the_cap(result.output)
+        *lines, blank, notice = result.output.split("\n")
+        last = len(lines)
+        assert lines == [line.format(n=n) for n in range(1, last + 1)]
+        assert blank == ""
+        assert notice == f"[Showing lines 1-{last} of 100000. Use offset={last + 1} to continue.]"
+        assert (result.data["next_offset"], result.data["truncated"]) == (last + 1, True)
+
+        following = asyncio.run(ReadTool().execute(path=str(target), offset=last + 1))
+        assert following.output.startswith(line.format(n=last + 1) + "\n")
+
+    def test_read_cuts_a_long_line(self, tmp_path) -> None:
+        target = tmp_path / "long.txt"
+        target.write_text("a" * 100_000 + "\nshort\n" + "b" * 2001, encoding="utf-8")
+        result = asyncio.run(ReadTool().execute(path=str(target)))
+        assert result.output == (
+            "a" * 2000 + "… [line truncated, 100000 chars]\nshort\n" + "b" * 2000 + "… [line truncated, 2001 chars]"
+        )
+        assert result.data["total_lines"] == 3
+
+    def test_read_keeps_memory_bounded(self, tmp_path) -> None:
+        target = tmp_path / "one-line.txt"
+        target.write_text("a" * (10 * 2**20) + "\nshort\n", encoding="utf-8")
+        tracemalloc.start()
+        try:
+            result = asyncio.run(ReadTool().execute(path=str(target)))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 4 * 2**20  # the file holds 10 MiB
+        assert result.output.endswith(f"… [line truncated, {10 * 2**20} chars]\nshort\n")
 
     def test_read_missing_file_returns_error(self, tmp_path) -> None:
         missing = tmp_path / "missing.txt"
@@ -721,6 +789,17 @@ class TestFileTools:
         result = asyncio.run(EditTool().execute(path=str(target), old_string=old_string, new_string="x"))
         assert error in result.error
         assert target.read_text(encoding="utf-8") == "a = 1\nb = 2\n"
+
+    @pytest.mark.skipif(
+        shutil.which("patch") is None, reason="needs the patch CLI (the agent-worker image installs it)"
+    )
+    def test_apply_patch_applies_a_unified_diff(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.chdir(tmp_path)  # patch runs in the working directory
+        (tmp_path / "notes.txt").write_text("one\ntwo\n", encoding="utf-8")
+        diff = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n"
+        result = asyncio.run(ApplyPatchTool().execute(patch=diff))
+        assert result.error is None
+        assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "one\nthree\n"
 
 
 # ---- ExecTool / ProcessTool ----
@@ -811,7 +890,7 @@ class TestExecTool:
         )
         assert time.monotonic() - start < 2
         assert result.data.get("return_code") == 0
-        assert result.data["stdout"] == "done\n"
+        assert result.output.startswith("done\n")
         assert "`process` tool" in result.output
         assert not _alive(int((tmp_path / "pid").read_text(encoding="utf-8")))
 
@@ -827,6 +906,55 @@ class TestExecTool:
         assert param.default == 120
         assert "larger" in param.description
         assert inspect.signature(ExecTool.execute).parameters["timeout"].default == 120
+
+    def test_small_output_is_whole_and_creates_no_spill_dir(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        result = asyncio.run(ExecTool().execute(command="echo hi"))
+        assert result.output == "hi\n"
+        assert result.data == {"return_code": 0, "truncated": False, "spill_path": None}
+        assert list(tmp_path.iterdir()) == []
+
+    def test_stderr_is_interleaved_with_stdout(self) -> None:
+        result = asyncio.run(ExecTool().execute(command="echo out; echo err >&2; echo more"))
+        assert result.output == "out\nerr\nmore\n"
+
+    def test_long_output_keeps_the_tail_and_spills_all_of_it(self) -> None:
+        result = asyncio.run(ExecTool().execute(command="seq 1 100000"))
+        assert _within_the_cap(result.to_model_content())
+        *tail, blank, notice = result.output.split("\n")
+        match = TAIL_NOTICE.fullmatch(notice)
+        assert match is not None
+        assert blank == ""
+        assert tail == [str(n) for n in range(100_001 - int(match[1]), 100_001)]
+        assert int(match[2]) == 100_000
+        assert Path(match[5]).read_text(encoding="utf-8") == "".join(f"{n}\n" for n in range(1, 100_001))
+        assert result.data == {"return_code": 0, "truncated": True, "spill_path": match[5]}
+
+    @pytest.mark.parametrize(
+        ("command", "timeout", "error"),
+        [
+            ("seq 1 100000; exit 3", 10, "Command exited with code 3."),
+            ("seq 1 100000; exec sleep 30", 1, "Command timed out after 1s"),
+        ],
+        ids=["non-zero-exit", "timeout"],
+    )
+    def test_a_failed_command_keeps_the_tail_notice_and_the_error(self, command, timeout, error) -> None:
+        content = asyncio.run(ExecTool().execute(command=command, timeout=timeout)).to_model_content()
+        assert _within_the_cap(content)
+        *_, notice, blank, last = content.split("\n")
+        assert TAIL_NOTICE.fullmatch(notice)
+        assert blank == ""
+        assert last.startswith(f"Error: {error}")
+
+    def test_memory_stays_bounded_for_a_flood_of_output(self) -> None:
+        tracemalloc.start()
+        try:
+            result = asyncio.run(ExecTool().execute(command="yes | head -c 50000000"))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 8 * 2**20  # the command prints 50 MB
+        assert Path(result.data["spill_path"]).stat().st_size == 50_000_000
 
 
 class TestProcessTool:
@@ -862,16 +990,25 @@ class TestProcessTool:
         assert first.output == "one\n"
         assert second.output == ""
 
-    def test_buffer_is_bounded(self, monkeypatch) -> None:
-        monkeypatch.setattr(coding, "_PROCESS_BUFFER_MAX_LINES", 10)
+    def test_output_over_the_cap_keeps_the_tail_and_spills_the_rest(self) -> None:
         tool = ProcessTool()
-        asyncio.run(tool.execute(action="start", session_id="seq", command="seq 1 100"))
+        asyncio.run(tool.execute(action="start", session_id="seq", command="seq 1 100000; echo err >&2"))
         try:
             _BACKGROUND_PROCESSES["seq"]["thread"].join(timeout=5)
-            output = asyncio.run(tool.execute(action="output", session_id="seq")).output
+            first = asyncio.run(tool.execute(action="output", session_id="seq"))
+            second = asyncio.run(tool.execute(action="output", session_id="seq"))
         finally:
             asyncio.run(tool.execute(action="stop", session_id="seq"))
-        assert output.splitlines() == [str(n) for n in range(91, 101)]
+        assert _within_the_cap(first.output)
+        *tail, blank, notice = first.output.split("\n")
+        match = TAIL_NOTICE.fullmatch(notice)
+        assert match is not None
+        assert blank == ""
+        assert tail == [*(str(n) for n in range(100_002 - int(match[1]), 100_001)), "err"]
+        # The lines the tail leaves out stay readable in the spill file.
+        expected = "".join(f"{n}\n" for n in range(1, 100_001)) + "err\n"
+        assert Path(match[5]).read_text(encoding="utf-8") == expected
+        assert second.output == ""
 
     def test_start_rejects_a_session_id_in_use(self) -> None:
         tool = ProcessTool()
@@ -903,6 +1040,56 @@ class TestProcessTool:
         coding.stop_background_processes()
         assert _BACKGROUND_PROCESSES == {}
         assert not any(_alive(pid) for pid in pids)
+
+
+# ---- WebFetchTool / BrowserTool: bounded fetches ----
+
+
+def _response(body: bytes) -> MagicMock:
+    """A urlopen response that serves `body`."""
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.side_effect = io.BytesIO(body).read
+    response.headers.get_content_charset.return_value = "utf-8"
+    return response
+
+
+FETCH_TOOLS = [
+    pytest.param(WebFetchTool, "marvin.tools.coding.safe_urlopen", id="web_fetch"),
+    pytest.param(BrowserTool, "marvin.tools.builtin.safe_urlopen", id="browser_fetch"),
+]
+
+
+@pytest.mark.parametrize(("tool_cls", "urlopen"), FETCH_TOOLS)
+class TestFetchTools:
+    def test_reads_a_bounded_body(self, tool_cls, urlopen) -> None:
+        response = _response(b"hello")
+        with patch(urlopen, return_value=response):
+            result = asyncio.run(tool_cls().execute(url="http://example.com"))
+        response.read.assert_called_once_with(FETCH_MAX_BYTES + 1)
+        assert result.output == "hello"
+
+    def test_a_long_page_shows_its_head_and_spills_the_text(self, tool_cls, urlopen) -> None:
+        body = "".join(f"{n}\n" for n in range(1, 100_001)).encode()
+        with patch(urlopen, return_value=_response(body)):
+            result = asyncio.run(tool_cls().execute(url="http://example.com"))
+        assert _within_the_cap(result.to_model_content())
+        *head, blank, notice = result.output.split("\n")
+        match = HEAD_NOTICE.fullmatch(notice)
+        assert match is not None
+        assert blank == ""
+        assert head == [str(n) for n in range(1, int(match[1]) + 1)]
+        spilled = Path(match[5]).read_text(encoding="utf-8")
+        assert spilled.startswith("1\n2\n3\n")
+        assert spilled.rstrip("\n").endswith("\n100000")
+
+    def test_a_body_over_the_bound_says_so(self, tool_cls, urlopen, monkeypatch) -> None:
+        monkeypatch.setattr(truncate, "FETCH_MAX_BYTES", 1000)
+        response = _response(b"x" * 5000)
+        with patch(urlopen, return_value=response):
+            result = asyncio.run(tool_cls().execute(url="http://example.com"))
+        response.read.assert_called_once_with(1001)
+        assert result.output == "x" * 1000 + "\n\n[Only the first 1000 bytes of the response body were read.]"
 
 
 # ---- GrepTool / GlobTool ----
@@ -1007,6 +1194,14 @@ class TestGrepTool:
         result = asyncio.run(GrepTool().execute(pattern="needle", limit=limit))
         assert result.output == _truncated(NEEDLE_LINES[:shown], shown)
         assert result.data == {"count": shown, "truncated": True}
+
+    def test_the_output_cap_keeps_the_truncation_note(self, search_tree) -> None:
+        (search_tree / "wide.txt").write_text(("needle".ljust(600, "x") + "\n") * 300, encoding="utf-8")
+        result = asyncio.run(GrepTool().execute(pattern="needle", path="wide.txt"))
+        content = result.to_model_content()
+        assert _within_the_cap(content)
+        assert HEAD_NOTICE.search(content)
+        assert content.endswith("[Results truncated at 100. Narrow the pattern or path, or raise limit.]")
 
     @pytest.mark.parametrize("length", [600, 100_000])  # the longer one overruns a 64 KiB line buffer
     def test_cuts_long_lines(self, search_tree, length) -> None:
@@ -1120,24 +1315,3 @@ class TestRipgrepProcess:
         with pytest.raises(TimeoutError):  # wait_for cancels the tool call
             asyncio.run(asyncio.wait_for(SEARCH_TOOLS[name]().execute(pattern="needle"), 0.5))
         assert not _alive(_read_pid(hanging_rg))
-
-
-# ---- BrowserAutomationTool ----
-
-
-class TestBrowserAutomationTool:
-    def test_screenshot_defaults_to_the_system_temp_dir(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        page = AsyncMock()
-        browser = AsyncMock()
-        browser.new_page.return_value = page
-        playwright = MagicMock()
-        playwright.chromium.launch = AsyncMock(return_value=browser)
-        session = MagicMock()
-        session.__aenter__ = AsyncMock(return_value=playwright)
-        session.__aexit__ = AsyncMock(return_value=None)
-        with patch("marvin.tools.coding.async_playwright", return_value=session):
-            result = asyncio.run(BrowserAutomationTool().execute(action="screenshot"))
-        expected = str(tmp_path / "screenshot.png")
-        page.screenshot.assert_awaited_once_with(path=expected, full_page=True)
-        assert result.data == {"path": expected}

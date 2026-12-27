@@ -173,7 +173,7 @@ contract; it must never move into `marvin/`.
 | `marvin/loop.py` | `run_tool_loop()` — the tool-call loop, shared by every provider client |
 | `marvin/context.py` | `ContextBundleService` — reads customer context from S3 |
 | `marvin/workspace.py` | `clone()` — the per-run clone of the envelope's repository, with credentials and git identity; `checkout_branch()` — the work branch or the PR head in it |
-| `marvin/llm/` | LLM clients (Anthropic, Gemini, OpenAI, Ollama) |
+| `marvin/llm/` | LLM clients (Anthropic, Gemini, OpenAI, Ollama); error classes and the retry policy (`retry.py`) |
 | `marvin/tools/` | Tool base classes, registry, built-in tools, coding tools, `ToolPolicy` (`policy.py`), URL checks (`urls.py`) |
 | `marvin/rate_limiter.py` | Thread-safe sliding-window rate limiter (keyed by agent name) |
 
@@ -184,18 +184,19 @@ contract; it must never move into `marvin/`.
 - **Task**: `repository` (`owner/name`), `issue_url` (an issue or PR in `repository`) and `action` (`develop` | `review`). `task_prompt()` builds the agent's task from them, then appends the optional `user_message`. Its `working_directory` and `work_branch` arguments add those lines to the environment block; `entrypoint.py` passes both, `marvin/worker.py` neither.
 - **`agent` block** (`AgentSpec`): `provider`, `model_name` and `tool_profile` (lowercase) are required; `max_tokens`, `tools_allow` and `tools_deny` are optional. `agent_config(api_key)` builds the runner's `AgentConfig` from it. `provider: bedrock` parses, but has no client until [#80](https://github.com/weyucou/wyc6k-task-runner/issues/80).
 - **No secrets on the wire**: `agent.api_key` is rejected. `CredentialResolver.resolve()` returns the key from `anthropic_api_key_secret_id` or `ANTHROPIC_API_KEY`. Endpoints such as `base_url` come from the runner environment (`OPENAI_BASE_URL` for `vllm`).
-- **Parse errors** name the field in the pydantic `loc`: an unknown `schema_version`, a missing `repository`, a `repository` name of `.` or `..`, an `issue_url` outside `repository`. `entrypoint.py` exits `2`. Unknown fields are ignored.
+- **Step limit**: `max_tool_iterations` (`1..200`, default 10) caps a run's LLM calls before the hand-off call ([AgentRunner](#agentrunner)).
+- **Parse errors** name the field in the pydantic `loc`: an unknown `schema_version`, a missing `repository`, a `repository` name of `.` or `..`, an `issue_url` outside `repository`, a `max_tool_iterations` outside `1..200`. `entrypoint.py` exits `2`. Unknown fields are ignored.
 - **Runner-internal**: `session_id` (defaults to `task_id`), `conversation_history` and `enable_tools`.
 
 ## TaskEnvelope flow
 
 ```
 SQS → poll_once() → TaskEnvelope.model_validate_json()
-    → CredentialResolver.resolve(envelope)  # GITHUB_TOKEN env var; returns the LLM api_key
-    → ContextBundleService.pull(context_s3_prefix)  # fetch CLAUDE.md, SOPs, memories
-    → AgentRunner(agent=envelope.agent_config(api_key), session_id=str)
+    → CredentialResolver.resolve(envelope)  # GITHUB_TOKEN env var; returns the LLM api_key (Anthropic agents only)
+    → ContextBundleService.pull(context_s3_prefix)  # CLAUDE.md, SOPs, README.md, MEMORY.md, newest memory files
+    → AgentRunner(agent=envelope.agent_config(api_key), session_id=str, context_bundle=CustomerContextBundle)
     → runner.chat(envelope.task_prompt(), ...)
-    → run_tool_loop()  # marvin/loop.py: one client.generate() per turn; ToolPolicy checks each tool call, ToolRegistry runs it; returns LoopResult
+    → run_tool_loop()  # marvin/loop.py: one client.generate() per turn, retried on a transient error; ToolPolicy checks each tool call, ToolRegistry runs it; returns LoopResult
     → result dict → delete SQS message when the run succeeded, else leave it for redelivery (→ DLQ)
 ```
 
@@ -208,12 +209,14 @@ SQS → poll_once() → TaskEnvelope.model_validate_json()
 `marvin/runner.py` — builds the system prompt and tool list, then runs the tool-call loop: `run_tool_loop()` in `marvin/loop.py`, shared by every provider client. Clients implement single-call `generate()` only.
 
 - Returns a `LoopResult`: `outcome` (`succeeded` | `failed`), `reason` (`llm_error` | `step_limit` | `output_limit`), the output `text` and the history
-- An error response from the provider client fails the run (`llm_error`); its message goes to the log, never to memory
-- Up to 10 iterations per task. At the cap, the loop makes one final call without tools, and the run fails (`step_limit`)
+- A failed LLM call fails the run (`llm_error`), unless [a retry](#errors-and-retries) succeeds; the error goes to the log, never to memory
+- Step limit: the envelope's `max_tool_iterations` LLM calls per task: `1..200`, default 10; a retry does not count (`DEFAULT_MAX_TOOL_ITERATIONS` and `MAX_TOOL_ITERATIONS_LIMIT` in `marvin/definitions.py`). A value outside the bound fails the parse naming the field, and `entrypoint.py` exits `2`. At the limit, the loop appends `STEP_LIMIT_PROMPT` and makes one hand-off call, which asks for the completed work, the remaining work and the state of the workspace
+  - The hand-off call keeps the tool definitions, which a history with tool calls needs, and sets tool choice to none (`ToolChoice.NONE`): Anthropic `{"type": "none"}`, OpenAI/vLLM `"none"`, Gemini function calling mode `NONE`. Ollama has no tool choice, so it is sent no tools
+  - A tool call in the reply is not run. The run fails (`step_limit`), and the hand-off is its output text, written to memory
 - A reply cut off at `max_tokens` gets another turn: its tool calls are skipped and the model is asked to reissue them, or it is asked to continue its text. `MAX_CONTINUATIONS` (3) such replies in a row get another turn; the next one fails the run (`output_limit`)
 - Sends only the agent's allowed tools; `ToolPolicy` rejects calls to any other ([Tool System → Enforcement](#enforcement))
 - Rate limiting between LLM calls
-- Accepts a `context_bundle: ProjectContextBundle` loaded from S3 at worker startup
+- System prompt: the task's `context_bundle` (`CustomerContextBundle`, pulled from S3 per task), then `agent.system_prompt`. The bundle part holds CLAUDE.md, the SOPs and the project goals, then `MEMORY.md` and the newest memory entries. `pull()` reads at most `MEMORY_RECENT_ENTRIES` (default 7) memory files, and `MEMORY.md` plus the entries are capped at `MEMORY_CONTEXT_MAX_CHARS` (default 20 000) characters. `worker.py` and `entrypoint.py` both pass the bundle, so both paths send the same prompt.
 
 ## Tool System
 
@@ -221,12 +224,14 @@ All tools inherit from `BaseTool` (`marvin/tools/base.py`) and are registered vi
 
 A tool reports failure with `ToolResult.from_error(message, output=partial_output)`. The model receives `ToolResult.to_model_content()` — the partial output, then `Error: <message>` — flagged as an error result (Anthropic `is_error`, Gemini `error` key).
 
+`to_model_content()` also caps every result, by default at 2,000 lines / 50 KB, notice included (`marvin/tools/truncate.py`, [README → Tool output cap](README.md#tool-output-cap)). It is the backstop for every tool and keeps the head. `read` (head, with the `offset` to continue) and `exec` / `process` (tail, in bounded memory) cut their own output first, and the backstop leaves it as it is. Cut output goes to a spill file in a per-run directory, which `entrypoint.py` and `worker.py` delete after `stop_background_processes()`.
+
 ### Tool Profiles
 
 | Profile | Tools |
 |---------|-------|
 | `MINIMAL` | None: LLM response only |
-| `CODING` | File I/O, file search (`grep`, `glob`), shell, web fetch/search, sub-agent sessions, image analysis, memory, GitHub issues and PRs, `askcc_run`. Not `browser`, `calculator` or `get_datetime` |
+| `CODING` | File I/O, file search (`grep`, `glob`), shell, web fetch/search, memory, GitHub issues and PRs. Not `calculator` or `get_datetime` |
 | `MESSAGING` | None: it matches name prefixes (`send`, `slack`, …) that no registered tool has |
 | `FULL` | All registered tools (the default) |
 
@@ -247,21 +252,25 @@ AgentRunner.run()
 
 - `before_tool_call` (`marvin/loop.py`) is the only hook point. A rejected call never reaches the registry; the model receives the reason as the tool result.
 - Runs are unattended, so `require_approval` tools that are allowed run and are logged. `tools_deny` is the gate.
-- `web_fetch`, `browser_fetch` and `image` open URLs through `safe_urlopen` (`marvin/tools/urls.py`): http(s) only, and no loopback, link-local (IMDS, ECS task metadata), unspecified or `fd00:ec2::254` address, checked again on each redirect. `browser` runs `check_url` before navigating.
+- `web_fetch` and `browser_fetch` open URLs through `safe_urlopen` (`marvin/tools/urls.py`): http(s) only, and no loopback, link-local (IMDS, ECS task metadata), unspecified or `fd00:ec2::254` address, checked again on each redirect.
 
-What is not enforced (root `exec` with the full environment, paths, DNS rebinding, browser redirects): [README → Tool enforcement](README.md#tool-enforcement).
+What is not enforced (root `exec` with the full environment, paths, DNS rebinding): [README → Tool enforcement](README.md#tool-enforcement).
 
-### Key Coding Tools
+### Coding Tools
+
+Core tools (date/time, calculator, web search, page fetch, memory) are listed in [README → Available Tools](README.md#available-tools).
 
 | Tool | `require_approval` | Description |
 |------|-------------------|-------------|
 | `ReadTool` | No | Read file contents |
 | `WriteTool` | Yes | Write/overwrite a file |
 | `EditTool` | Yes | Targeted string replacement |
+| `ApplyPatchTool` | Yes | Apply a unified diff via the `patch` CLI |
 | `ExecTool` | Yes | Run shell commands (includes `gh` CLI) |
-| `SessionsSpawnTool` | Yes | Spawn a Claude CLI sub-agent |
-| `SessionsSendTool` | Yes | Send prompt to a sub-agent |
-| `BrowserTool` | Yes | Browser automation via Playwright |
+| `ProcessTool` | Yes | Manage long-running background shell sessions |
+| `WebFetchTool` | No | Fetch URL content as plain text |
+| `GitHubIssueTool` | No | Issue actions via `gh` |
+| `GitHubPRTool` | No | Pull request actions via `gh` |
 
 ## LLM Clients
 
@@ -272,6 +281,22 @@ What is not enforced (root `exec` with the full environment, paths, DNS rebindin
 - OpenAI / vLLM
 
 Provider and model are set per task, by the envelope's `agent` block.
+
+### Errors and retries
+
+A client raises a failed API call as a `ProviderError` with an `ErrorClass`. `generate_with_retry()` (`marvin/llm/retry.py`) wraps each `generate()` call and retries `transient` errors. The SDKs' own retries are off, so attempts are not multiplied.
+
+| Class | Errors | Retried |
+|-------|--------|---------|
+| `transient` | 408, 409, 429, 5xx; a dropped connection or a timeout | Yes |
+| `quota` | 402; a 400 or 429 that says a quota, credit balance or spend limit is used up | No |
+| `context_overflow` | 413; a message that says the conversation is over the context limit | No |
+| `fatal` | Any other status (auth, invalid request); a reply that cannot be parsed | No |
+
+- The delay is the server's `retry-after-ms` or `retry-after` (Gemini: `RetryInfo`), else a backoff: 2 s, doubled up to 10 s. When the server asks for more than 60 s, the call fails at once. Settings: [README → LLM retry settings](README.md#llm-retry-settings)
+- `x-should-retry` from the server overrides `transient` and `fatal`
+- Gemini says "quota" in a per-minute 429 too: it is `quota` only when the violated quota's ID names a daily one
+- Each retry logs its attempt number, delay and class. An error that ends the run is logged with `error_class` and `attempts`
 
 ## Multi-Tenancy
 

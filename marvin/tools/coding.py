@@ -1,43 +1,108 @@
 # Copyright (c) 2026 MNKT
-"""Coding tools for file operations, shell execution, web fetching, and agent sessions."""
+"""Coding tools for file operations, shell execution, web fetching, and GitHub."""
 
 import asyncio
-import base64
 import fnmatch
 import itertools
-import logging
 import os
 import re
 import shutil
 import signal
 import subprocess
-import tempfile
+import sys
 import threading
 import time
-from collections import deque
 from pathlib import Path, PurePosixPath
-from typing import IO, TYPE_CHECKING, Any
-from urllib.request import Request, urlopen
+from typing import TYPE_CHECKING, Any, TextIO
+from urllib.request import Request
 
+from marvin.settings import TOOL_OUTPUT_MAX_BYTES, TOOL_OUTPUT_MAX_LINES
 from marvin.tools.base import BaseTool, ToolParameter, ToolResult, ToolStatus
-from marvin.tools.urls import check_url, safe_urlopen
+from marvin.tools.truncate import OutputCapture, cap_head, measure, read_body
+from marvin.tools.urls import safe_urlopen
 
 if TYPE_CHECKING:
+    import io
     from collections.abc import Callable, Iterator
 
-logger = logging.getLogger(__name__)
 
-try:
-    from playwright.async_api import async_playwright  # noqa: PLC0415
-except ImportError:
-    async_playwright = None  # type: ignore[assignment]
+_READ_MAX_LINE_CHARS = 2000  # a longer line is cut, with a marker giving its length
+_READ_CHUNK_CHARS = 64 * 1024  # how much `read` takes at a time when it skips or counts
+
+
+def _read_notice(first: int, last: int, total: int) -> str:
+    return f"[Showing lines {first}-{last} of {total}. Use offset={last + 1} to continue.]"
+
+
+# The room the read notice takes after the last line: a blank line, then the notice with numbers up to sys.maxsize.
+_READ_NOTICE_LINES, _READ_NOTICE_BYTES = measure("\n" + _read_notice(sys.maxsize, sys.maxsize, sys.maxsize))
+
+
+def _read_line(f: TextIO) -> str:
+    """The next line of `f` ("" at the end), cut to _READ_MAX_LINE_CHARS; the rest of a longer line is skipped."""
+    line = f.readline(_READ_MAX_LINE_CHARS + 1)
+    if len(line) <= _READ_MAX_LINE_CHARS or line.endswith("\n"):
+        return line
+    length = len(line)
+    while rest := f.readline(_READ_CHUNK_CHARS):
+        length += len(rest)
+        if rest.endswith("\n"):
+            return f"{line[:_READ_MAX_LINE_CHARS]}… [line truncated, {length - 1} chars]\n"
+    return f"{line[:_READ_MAX_LINE_CHARS]}… [line truncated, {length} chars]"
+
+
+def _count_lines_left(f: TextIO) -> int:
+    count, last = 0, "\n"
+    while chunk := f.read(_READ_CHUNK_CHARS):
+        count += chunk.count("\n")
+        last = chunk[-1]
+    return count if last == "\n" else count + 1
+
+
+def _read_lines(f: TextIO, path: str, start: int, limit: int) -> ToolResult:
+    """Lines `start` on of `f`, `limit` of them when positive, within the output cap and its notice."""
+    stop = start + limit if limit > 0 else None  # the first line not asked for
+    max_lines = TOOL_OUTPUT_MAX_LINES - _READ_NOTICE_LINES
+    max_bytes = TOOL_OUTPUT_MAX_BYTES - _READ_NOTICE_BYTES
+    shown: list[str] = []
+    size = number = 0
+    more = False  # lines remain after the shown ones
+    while line := _read_line(f):
+        number += 1
+        if number < start:
+            continue
+        line_bytes = len(line.encode())
+        if number == stop or (shown and (len(shown) == max_lines or size + line_bytes > max_bytes)):
+            more = True
+            break
+        shown.append(line)
+        size += line_bytes
+    total = number + _count_lines_left(f) if more else number
+    last = start + len(shown) - 1
+    output = "".join(shown)
+    if more:  # every shown line ends with a newline: only the file's last line may lack one
+        output += "\n" + _read_notice(start, last, total)
+    return ToolResult.success(
+        output=output,
+        data={
+            "path": path,
+            "lines_read": len(shown),
+            "total_lines": total,
+            "next_offset": last + 1 if more else None,
+            "truncated": more and number != stop,  # the cap, not `limit`, ended the read
+        },
+    )
 
 
 class ReadTool(BaseTool):
     """Read the contents of a file."""
 
     name = "read"
-    description = "Read the contents of a file at the given path. Returns the file content as text."
+    description = (
+        "Read the contents of a file at the given path. Returns the file content as text: at most "
+        f"{TOOL_OUTPUT_MAX_LINES} lines or {TOOL_OUTPUT_MAX_BYTES} bytes per call, with lines over "
+        f"{_READ_MAX_LINE_CHARS} characters cut. When lines remain, the result ends with the offset to continue from."
+    )
     parameters = [
         ToolParameter(
             name="path",
@@ -55,27 +120,17 @@ class ReadTool(BaseTool):
         ToolParameter(
             name="limit",
             type="number",
-            description="Maximum number of lines to read. Defaults to all lines.",
+            description="Maximum number of lines to read. Defaults to all lines, up to the output cap.",
             required=False,
             default=0,
         ),
     ]
 
     async def execute(self, path: str, offset: int = 1, limit: int = 0) -> ToolResult:
-        """Read file contents."""
+        """Read file lines, a line at a time, so memory stays bounded whatever the file size."""
         try:
             with Path(path).expanduser().open(encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-
-            start = max(0, offset - 1)
-            end = start + limit if limit > 0 else len(lines)
-            selected = lines[start:end]
-
-            content = "".join(selected)
-            return ToolResult.success(
-                output=content,
-                data={"path": path, "lines_read": len(selected), "total_lines": len(lines)},
-            )
+                return _read_lines(f, path, max(1, int(offset)), int(limit))
         except FileNotFoundError:
             return ToolResult.from_error(f"File not found: {path}")
         except PermissionError:
@@ -260,10 +315,10 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
     await _poll_until(lambda: proc.returncode is not None, _KILL_GRACE_SECONDS)
 
 
-async def _read_into(stream: asyncio.StreamReader, sink: bytearray) -> None:
-    """Copy `stream` into `sink` until EOF; what was read survives cancellation."""
+async def _read_into(stream: asyncio.StreamReader, write: Callable[[bytes], object]) -> None:
+    """Pass `stream` to `write` until EOF, a chunk at a time; what was read survives cancellation."""
     while chunk := await stream.read(_READ_CHUNK_BYTES):
-        sink.extend(chunk)
+        write(chunk)
 
 
 class ExecTool(BaseTool):
@@ -272,11 +327,13 @@ class ExecTool(BaseTool):
     name = "exec"
     description = (
         "The primary interface for invoking CLI tools and shell commands. "
-        "Use this to call any installed CLI — gh, git, askcc, aws, terraform, or any other tool on PATH. "
+        "Use this to call any installed CLI — gh, git, or any other tool on PATH. "
         "Prefer this over specialised wrappers when a CLI already exists for the task. "
         "Commands run with stdin closed and are terminated on timeout; "
         "start servers and other background jobs with the `process` tool. "
-        "Increase timeout for long-running tools (e.g. askcc spawns a Claude session and may take hours)."
+        "Increase timeout for long-running tools (e.g. a full test suite or a large build). "
+        "stdout and stderr come back as one stream. Output over the output cap keeps its last lines, "
+        "and the full output is saved to a file named in the result."
     )
     require_approval = True
     parameters = [
@@ -312,60 +369,56 @@ class ExecTool(BaseTool):
                 command,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,  # one ordered stream: one tail to show, one spill file
                 cwd=work_dir,
                 start_new_session=True,  # the shell leads a new process group, so killpg reaches its children
             )
         except OSError as exc:
             return ToolResult.from_error(f"Error executing command: {exc}")
 
-        assert proc.stdout is not None  # both pipes exist: stdout and stderr are PIPE
-        assert proc.stderr is not None
-        stdout, stderr = bytearray(), bytearray()
-        readers = [
-            asyncio.create_task(_read_into(proc.stdout, stdout)),
-            asyncio.create_task(_read_into(proc.stderr, stderr)),
-        ]
-        pipes_held = False
-        try:
-            # Watch the shell itself: Process.wait() also waits for background children that inherited the pipes.
-            exited = await _poll_until(lambda: proc.returncode is not None, timeout)
-            if exited:
-                _, pending = await asyncio.wait(readers, timeout=_PIPE_DRAIN_SECONDS)
-                pipes_held = bool(pending)
-            if pipes_held or not exited:
+        assert proc.stdout is not None  # stdout is PIPE
+        with OutputCapture("exec") as capture:  # bounded memory, however much the command prints
+            reader = asyncio.create_task(_read_into(proc.stdout, capture.write))
+            pipes_held = False
+            try:
+                # Watch the shell itself: Process.wait() also waits for background children that inherited the pipe.
+                exited = await _poll_until(lambda: proc.returncode is not None, timeout)
+                if exited:
+                    _, pending = await asyncio.wait([reader], timeout=_PIPE_DRAIN_SECONDS)
+                    pipes_held = bool(pending)
+                if pipes_held or not exited:
+                    await _terminate_process_group(proc)
+                    await asyncio.wait([reader], timeout=_PIPE_DRAIN_SECONDS)
+            except asyncio.CancelledError:
                 await _terminate_process_group(proc)
-                await asyncio.wait(readers, timeout=_PIPE_DRAIN_SECONDS)
-        except asyncio.CancelledError:
-            await _terminate_process_group(proc)
-            raise
-        finally:
-            for reader in readers:
+                raise
+            finally:
                 reader.cancel()
 
-        out = stdout.decode(errors="replace")
-        err = stderr.decode(errors="replace")
-        output = out + (f"\n[stderr]\n{err}" if err else "")
-        if not exited:
-            message = (
-                f"Command timed out after {timeout}s and was terminated. "
-                "Rerun with a larger timeout (seconds) if it needs more time."
-            )
-            return ToolResult.from_error(message, output=output)
-        if pipes_held:
-            output += (
-                "\n[Background processes started by the command kept its output open and were terminated. "
-                "Use the `process` tool for long-running jobs.]"
-            )
-        data = {"return_code": proc.returncode, "stdout": out, "stderr": err}
-        if proc.returncode == 0:
-            return ToolResult.success(output=output, data=data)
-        return ToolResult(
-            status=ToolStatus.ERROR,
-            output=output,
-            error=f"Command exited with code {proc.returncode}.",
-            data=data,
-        )
+            # to_model_content() appends a failed call's error after a blank line. The rendered output leaves room
+            # for it, so the cap never cuts the notice that ends the output.
+            if not exited:
+                message = (
+                    f"Command timed out after {timeout}s and was terminated. "
+                    "Rerun with a larger timeout (seconds) if it needs more time."
+                )
+                return ToolResult.from_error(message, output=capture.render(reserve=f"\n\nError: {message}"))
+            note = ""
+            if pipes_held:
+                note = (
+                    "\n[Background processes started by the command kept its output open and were terminated. "
+                    "Use the `process` tool for long-running jobs.]"
+                )
+            error = f"Command exited with code {proc.returncode}." if proc.returncode else None
+            output = capture.render(reserve=note + (f"\n\nError: {error}" if error else "")) + note
+            data = {
+                "return_code": proc.returncode,
+                "truncated": capture.truncated,
+                "spill_path": str(capture.path) if capture.path else None,
+            }
+            if error is None:
+                return ToolResult.success(output=output, data=data)
+            return ToolResult(status=ToolStatus.ERROR, output=output, error=error, data=data)
 
 
 _SEARCH_DEFAULT_LIMIT = 100
@@ -451,7 +504,7 @@ async def _run_ripgrep(args: list[str], take: Callable[[str], str | None], limit
     assert proc.stderr is not None
     results: list[str] = []
     stderr = bytearray()
-    readers = [asyncio.create_task(_read_into(proc.stderr, stderr))]
+    readers = [asyncio.create_task(_read_into(proc.stderr, stderr.extend))]
     timed_out = False
     try:
         async with asyncio.timeout(_SEARCH_TIMEOUT_SECONDS):
@@ -465,7 +518,7 @@ async def _run_ripgrep(args: list[str], take: Callable[[str], str | None], limit
     finally:  # also on cancellation
         if proc.returncode is None:
             await _terminate_process_group(proc)
-        readers.append(asyncio.create_task(_read_into(proc.stdout, bytearray())))  # drain, so the pipes close
+        readers.append(asyncio.create_task(_read_into(proc.stdout, bytearray().extend)))  # drain, so the pipes close
         await asyncio.wait(readers, timeout=_PIPE_DRAIN_SECONDS)
         for reader in readers:
             reader.cancel()
@@ -480,7 +533,8 @@ async def _run_ripgrep(args: list[str], take: Callable[[str], str | None], limit
         )
     truncated = len(results) > limit
     if truncated:
-        output += f"\n\n[Results truncated at {limit}. Narrow the pattern or path, or raise limit.]"
+        note = f"\n\n[Results truncated at {limit}. Narrow the pattern or path, or raise limit.]"
+        output = cap_head(output, name="search", reserve=note) + note  # so the output cap never cuts the note
     return ToolResult.success(output or empty, data={"count": min(len(results), limit), "truncated": truncated})
 
 
@@ -638,10 +692,17 @@ class GlobTool(BaseTool):
         )
 
 
-# Background process registry: session_id -> {"proc": Popen, "buf": output lines not yet read, "thread": reader}
+# Background process registry: session_id -> {"proc": Popen, "capture": output not yet read, "thread": reader}
 _BACKGROUND_PROCESSES: dict[str, dict[str, Any]] = {}
 _BACKGROUND_LOCK = threading.Lock()
-_PROCESS_BUFFER_MAX_LINES = 2000  # per session; older unread lines are dropped
+
+
+def _drain(stream: io.BufferedReader, entry: dict[str, Any]) -> None:
+    """Copy a session's output into its current capture until EOF, each chunk as soon as it arrives."""
+    with stream:  # closed at EOF, so a long-lived worker does not leak one pipe per session
+        while chunk := stream.read1(_READ_CHUNK_BYTES):
+            with _BACKGROUND_LOCK:
+                entry["capture"].write(chunk)
 
 
 def _terminate_process_groups(procs: list[subprocess.Popen]) -> None:
@@ -661,9 +722,11 @@ def _terminate_process_groups(procs: list[subprocess.Popen]) -> None:
 def stop_background_processes() -> None:
     """Terminate every `process` session; call when an agent run ends."""
     with _BACKGROUND_LOCK:
-        procs = [entry["proc"] for entry in _BACKGROUND_PROCESSES.values()]
+        entries = list(_BACKGROUND_PROCESSES.values())
         _BACKGROUND_PROCESSES.clear()
-    _terminate_process_groups(procs)
+        for entry in entries:
+            entry["capture"].close()  # under the lock: no reader writes, or creates a spill file, after this
+    _terminate_process_groups([entry["proc"] for entry in entries])
 
 
 class ProcessTool(BaseTool):
@@ -673,7 +736,8 @@ class ProcessTool(BaseTool):
     description = (
         "Manage long-running background processes. "
         "Actions: start (launch a background command), status (check if running), "
-        f"output (read the lines printed since the last output call; up to {_PROCESS_BUFFER_MAX_LINES} are kept), "
+        "output (read what the command printed since the last output call, stdout and stderr as one stream; "
+        "over the output cap, its last lines, with the full output saved to a file named in the result), "
         "stop (terminate), list (list all sessions). Sessions are stopped when the run ends."
     )
     require_approval = True
@@ -743,21 +807,13 @@ class ProcessTool(BaseTool):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     cwd=work_dir,
-                    text=True,
                     start_new_session=True,  # its own process group, so stop reaches the shell's children
                 )
-                buf: deque[str] = deque(maxlen=_PROCESS_BUFFER_MAX_LINES)
-
-                def _reader(stream: IO[str], b: deque[str]) -> None:
-                    with stream:  # closed at EOF, so a long-lived worker does not leak one pipe per session
-                        for line in stream:  # line by line, so `output` sees lines as they arrive
-                            with _BACKGROUND_LOCK:
-                                b.append(line)
-
-                t = threading.Thread(target=_reader, args=(proc.stdout, buf), daemon=True)
-                t.start()
+                session: dict[str, Any] = {"proc": proc, "capture": OutputCapture(f"process-{session_id}")}
+                session["thread"] = threading.Thread(target=_drain, args=(proc.stdout, session), daemon=True)
+                session["thread"].start()
                 with _BACKGROUND_LOCK:
-                    _BACKGROUND_PROCESSES[session_id] = {"proc": proc, "buf": buf, "thread": t}
+                    _BACKGROUND_PROCESSES[session_id] = session
                 return ToolResult.success(
                     output=f"Started session '{session_id}' (pid {proc.pid}).",
                     data={"session_id": session_id, "pid": proc.pid},
@@ -771,7 +827,6 @@ class ProcessTool(BaseTool):
             return ToolResult.from_error(f"Session '{session_id}' not found.")
 
         proc = entry["proc"]
-        buf = entry["buf"]
 
         if action == "status":
             running = proc.poll() is None
@@ -781,17 +836,25 @@ class ProcessTool(BaseTool):
             )
 
         if action == "output":
-            with _BACKGROUND_LOCK:
-                lines = list(buf)
-                buf.clear()
+            with _BACKGROUND_LOCK:  # the next read window starts now
+                capture = entry["capture"]
+                entry["capture"] = OutputCapture(f"process-{session_id}")
+            with capture:
+                output = capture.render()
             return ToolResult.success(
-                output="".join(lines),
-                data={"session_id": session_id, "lines": len(lines)},
+                output=output,
+                data={
+                    "session_id": session_id,
+                    "lines": capture.total_lines,
+                    "truncated": capture.truncated,
+                    "spill_path": str(capture.path) if capture.path else None,
+                },
             )
 
         if action == "stop":
             with _BACKGROUND_LOCK:
                 _BACKGROUND_PROCESSES.pop(session_id, None)
+                entry["capture"].close()  # unread output is dropped
             await asyncio.to_thread(_terminate_process_groups, [proc])
             return ToolResult.success(
                 output=f"Session '{session_id}' terminated.",
@@ -826,18 +889,19 @@ class WebFetchTool(BaseTool):
         """Fetch URL content."""
         try:
             loop = asyncio.get_event_loop()
-            content = await loop.run_in_executor(None, self._fetch, url, timeout)
+            content, note = await loop.run_in_executor(None, self._fetch, url, timeout)
             return ToolResult.success(
-                output=content,
+                output=cap_head(content, name=self.name, reserve=note) + note,
                 data={"url": url, "length": len(content)},
             )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.from_error(f"Failed to fetch {url}: {exc}")
 
-    def _fetch(self, url: str, timeout: int) -> str:
+    def _fetch(self, url: str, timeout: int) -> tuple[str, str]:
+        """The page as plain text, and the note `read_body` gives when the body is over its bound."""
         req = Request(url, headers={"User-Agent": "marvin-manager/1.0"})  # noqa: S310
         with safe_urlopen(req, timeout=timeout) as response:
-            raw = response.read()
+            raw, note = read_body(response)
             charset = response.headers.get_content_charset() or "utf-8"
             text = raw.decode(charset, errors="replace")
         # Strip HTML tags for readability
@@ -845,469 +909,7 @@ class WebFetchTool(BaseTool):
         text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL | re.IGNORECASE)
         text = re.sub(r"<[^>]+>", "", text)
         text = re.sub(r"\n{3,}", "\n\n", text)
-        return text.strip()
-
-
-class RealWebSearchTool(BaseTool):
-    """Search the web using Brave Search API."""
-
-    name = "web_search"
-    description = "Search the web using Brave Search API. Set BRAVE_SEARCH_API_KEY environment variable to enable."
-    parameters = [
-        ToolParameter(
-            name="query",
-            type="string",
-            description="The search query.",
-            required=True,
-        ),
-        ToolParameter(
-            name="num_results",
-            type="number",
-            description="Number of results to return (1-10).",
-            required=False,
-            default=5,
-        ),
-    ]
-
-    async def execute(self, query: str, num_results: int = 5) -> ToolResult:
-        """Search the web."""
-        api_key = os.getenv("BRAVE_SEARCH_API_KEY", "")
-        if not api_key:
-            return ToolResult.from_error(
-                "BRAVE_SEARCH_API_KEY environment variable is not set. "
-                "Obtain a key from https://api.search.brave.com/ and set it."
-            )
-
-        count = min(max(1, num_results), 10)
-        url = f"https://api.search.brave.com/res/v1/web/search?q={query}&count={count}"
-        try:
-            loop = asyncio.get_event_loop()
-            data = await loop.run_in_executor(None, self._search, url, api_key)
-            results = data.get("web", {}).get("results", [])
-            formatted = [
-                {
-                    "title": r.get("title", ""),
-                    "url": r.get("url", ""),
-                    "description": r.get("description", ""),
-                }
-                for r in results
-            ]
-            lines = [f"Search results for '{query}':"]
-            for i, r in enumerate(formatted, 1):
-                lines.append(f"\n{i}. {r['title']}\n   {r['url']}\n   {r['description']}")
-            return ToolResult.success(
-                output="\n".join(lines),
-                data={"query": query, "results": formatted, "count": len(formatted)},
-            )
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.from_error(f"Search failed: {exc}")
-
-    def _search(self, url: str, api_key: str) -> dict:
-        import json  # noqa: PLC0415
-
-        req = Request(url, headers={"Accept": "application/json", "X-Subscription-Token": api_key})  # noqa: S310
-        with urlopen(req, timeout=10) as resp:  # noqa: S310
-            return json.loads(resp.read())
-
-
-class AgentSessionManager:
-    """Thread-safe registry of spawned sub-agent sessions."""
-
-    def __init__(self) -> None:
-        self._sessions: dict[str, subprocess.Popen] = {}
-        self._lock = threading.Lock()
-
-    def __contains__(self, session_id: str) -> bool:
-        with self._lock:
-            return session_id in self._sessions
-
-    def get(self, session_id: str) -> subprocess.Popen | None:
-        with self._lock:
-            return self._sessions.get(session_id)
-
-    def add(self, session_id: str, proc: subprocess.Popen) -> None:
-        with self._lock:
-            self._sessions[session_id] = proc
-
-    def clear(self) -> None:
-        with self._lock:
-            self._sessions.clear()
-
-
-_SESSION_MANAGER = AgentSessionManager()
-
-
-class SessionsSpawnTool(BaseTool):
-    """Spawn a sub-agent Claude CLI session."""
-
-    name = "sessions_spawn"
-    description = (
-        "Spawn a new Claude CLI sub-agent session with an initial prompt. "
-        "Returns a session_id that can be used with sessions_send."
-    )
-    require_approval = True
-    parameters = [
-        ToolParameter(
-            name="session_id",
-            type="string",
-            description="A unique identifier for this session.",
-            required=True,
-        ),
-        ToolParameter(
-            name="prompt",
-            type="string",
-            description="Initial prompt or system message for the sub-agent.",
-            required=True,
-        ),
-        ToolParameter(
-            name="model",
-            type="string",
-            description="Claude model to use (e.g., 'claude-sonnet-4-6'). Defaults to claude-sonnet-4-6.",
-            required=False,
-            default="claude-sonnet-4-6",
-        ),
-    ]
-
-    async def execute(self, session_id: str, prompt: str, model: str = "claude-sonnet-4-6") -> ToolResult:
-        """Spawn a Claude CLI sub-agent."""
-        if session_id in _SESSION_MANAGER:
-            return ToolResult.from_error(f"Session '{session_id}' already exists.")
-        try:
-            proc = subprocess.Popen(  # noqa: S603
-                ["claude", "--model", model, "--print"],  # noqa: S607
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            stdout, stderr = proc.communicate(input=prompt, timeout=120)
-            if proc.returncode != 0:
-                return ToolResult.from_error(
-                    f"Sub-agent failed (code {proc.returncode}): {stderr}",
-                    output=stdout,
-                )
-            _SESSION_MANAGER.add(session_id, proc)
-            return ToolResult.success(
-                output=stdout,
-                data={"session_id": session_id, "model": model},
-            )
-        except FileNotFoundError:
-            return ToolResult.from_error("'claude' CLI not found. Install the Claude CLI to use sessions.")
-        except subprocess.TimeoutExpired:
-            return ToolResult.from_error("Sub-agent timed out.")
-        except OSError as exc:
-            return ToolResult.from_error(f"Failed to spawn session: {exc}")
-
-
-class SessionsSendTool(BaseTool):
-    """Send a message to a spawned sub-agent session."""
-
-    name = "sessions_send"
-    description = "Send a prompt to an existing Claude CLI sub-agent session and return the response."
-    require_approval = True
-    parameters = [
-        ToolParameter(
-            name="session_id",
-            type="string",
-            description="The session identifier (from sessions_spawn).",
-            required=True,
-        ),
-        ToolParameter(
-            name="prompt",
-            type="string",
-            description="The message/prompt to send.",
-            required=True,
-        ),
-        ToolParameter(
-            name="model",
-            type="string",
-            description="Claude model to use. Defaults to claude-sonnet-4-6.",
-            required=False,
-            default="claude-sonnet-4-6",
-        ),
-    ]
-
-    async def execute(self, session_id: str, prompt: str, model: str = "claude-sonnet-4-6") -> ToolResult:
-        """Send a message to a sub-agent via Claude CLI."""
-        proc = _SESSION_MANAGER.get(session_id)
-        if proc is None:
-            return ToolResult.from_error(f"Session '{session_id}' not found. Use sessions_spawn first.")
-        try:
-            stdout, stderr = proc.communicate(input=prompt, timeout=120)
-            if proc.returncode != 0:
-                return ToolResult.from_error(
-                    f"Sub-agent failed (code {proc.returncode}): {stderr}",
-                    output=stdout,
-                )
-            return ToolResult.success(
-                output=stdout,
-                data={"session_id": session_id},
-            )
-        except subprocess.TimeoutExpired:
-            return ToolResult.from_error("Sub-agent timed out.")
-        except OSError as exc:
-            return ToolResult.from_error(f"Failed to send message: {exc}")
-
-
-class ImageTool(BaseTool):
-    """Analyze an image using a vision-capable LLM."""
-
-    name = "image"
-    description = (
-        "Analyze an image file or URL using an LLM with vision capability. "
-        "Returns a description or answer to a prompt about the image."
-    )
-    parameters = [
-        ToolParameter(
-            name="source",
-            type="string",
-            description="Path to an image file or a URL of the image.",
-            required=True,
-        ),
-        ToolParameter(
-            name="prompt",
-            type="string",
-            description="Question or instruction about the image. Defaults to 'Describe this image.'",
-            required=False,
-            default="Describe this image.",
-        ),
-    ]
-
-    async def execute(self, source: str, prompt: str = "Describe this image.") -> ToolResult:
-        """Analyze an image."""
-        api_key = os.getenv("ANTHROPIC_API_KEY", "")
-        if not api_key:
-            return ToolResult.from_error("ANTHROPIC_API_KEY environment variable is not set.")
-        try:
-            image_data, media_type = await self._load_image(source)
-            loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(
-                None,
-                self._call_vision,
-                api_key,
-                image_data,
-                media_type,
-                prompt,
-            )
-            return ToolResult.success(
-                output=result,
-                data={"source": source, "prompt": prompt},
-            )
-        except ImportError:
-            return ToolResult.from_error("anthropic package is required. Install it with: pip install anthropic")
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.from_error(f"Image analysis failed: {exc}")
-
-    async def _load_image(self, source: str) -> tuple[str, str]:
-        """Load image as base64 and detect media type."""
-        if source.startswith(("http://", "https://")):
-            loop = asyncio.get_event_loop()
-            raw = await loop.run_in_executor(None, self._fetch_url, source)
-        else:
-            raw = Path(source).expanduser().read_bytes()
-
-        encoded = base64.b64encode(raw).decode()
-        # Detect media type from magic bytes
-        if raw[:4] == b"\x89PNG":
-            media_type = "image/png"
-        elif raw[:2] == b"\xff\xd8":
-            media_type = "image/jpeg"
-        elif raw[:4] == b"GIF8":
-            media_type = "image/gif"
-        elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-            media_type = "image/webp"
-        else:
-            media_type = "image/jpeg"
-        return encoded, media_type
-
-    def _fetch_url(self, url: str) -> bytes:
-        req = Request(url, headers={"User-Agent": "marvin-manager/1.0"})  # noqa: S310
-        with safe_urlopen(req, timeout=30) as resp:
-            return resp.read()
-
-    def _call_vision(self, api_key: str, image_data: str, media_type: str, prompt: str) -> str:
-        import anthropic  # noqa: PLC0415
-
-        client = anthropic.Anthropic(api_key=api_key)
-        message = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=1024,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": image_data,
-                            },
-                        },
-                        {"type": "text", "text": prompt},
-                    ],
-                }
-            ],
-        )
-        return "".join(block.text for block in message.content if block.type == "text")
-
-
-class BrowserAutomationTool(BaseTool):
-    """Browser automation using Playwright."""
-
-    name = "browser"
-    description = (
-        "Control a web browser to navigate pages, click elements, fill forms, and extract content. "
-        "Requires the 'playwright' package and browser binaries."
-    )
-    require_approval = True
-    parameters = [
-        ToolParameter(
-            name="action",
-            type="string",
-            description="Action: 'navigate', 'click', 'type', 'screenshot', 'content', 'evaluate'.",
-            required=True,
-            enum=["navigate", "click", "type", "screenshot", "content", "evaluate"],
-        ),
-        ToolParameter(
-            name="url",
-            type="string",
-            description="URL to navigate to (required for action=navigate).",
-            required=False,
-            default="",
-        ),
-        ToolParameter(
-            name="selector",
-            type="string",
-            description="CSS selector for the target element (used with click, type).",
-            required=False,
-            default="",
-        ),
-        ToolParameter(
-            name="text",
-            type="string",
-            description="Text to type (used with action=type).",
-            required=False,
-            default="",
-        ),
-        ToolParameter(
-            name="script",
-            type="string",
-            description="JavaScript to evaluate in the page (used with action=evaluate).",
-            required=False,
-            default="",
-        ),
-        ToolParameter(
-            name="output_path",
-            type="string",
-            description=(
-                "Path to save screenshot (used with action=screenshot). "
-                "Defaults to screenshot.png in the system temp directory."
-            ),
-            required=False,
-            default="",
-        ),
-    ]
-
-    async def execute(
-        self,
-        *,
-        action: str,
-        url: str = "",
-        selector: str = "",
-        text: str = "",
-        script: str = "",
-        output_path: str = "",
-    ) -> ToolResult:
-        """Perform browser action."""
-        if async_playwright is None:
-            return ToolResult.from_error(
-                "playwright package is required. Install it with: pip install playwright && playwright install chromium"
-            )
-
-        try:
-            if url:
-                # Covers every page.goto below. Redirects and subresources inside Chromium are not checked.
-                await asyncio.to_thread(check_url, url)
-            async with async_playwright() as pw:
-                browser = await pw.chromium.launch(headless=True)
-                page = await browser.new_page()
-
-                if action == "navigate":
-                    if not url:
-                        return ToolResult.from_error("url is required for action=navigate")
-                    await page.goto(url, timeout=30000)
-                    title = await page.title()
-                    await browser.close()
-                    return ToolResult.success(
-                        output=f"Navigated to {url} — title: {title}",
-                        data={"url": url, "title": title},
-                    )
-
-                if action == "content":
-                    if url:
-                        await page.goto(url, timeout=30000)
-                    content = await page.content()
-                    # Strip tags
-                    plain = re.sub(r"<[^>]+>", "", content)
-                    plain = re.sub(r"\n{3,}", "\n\n", plain).strip()
-                    await browser.close()
-                    return ToolResult.success(
-                        output=plain[:10000],
-                        data={"length": len(plain)},
-                    )
-
-                if action == "screenshot":
-                    if url:
-                        await page.goto(url, timeout=30000)
-                    output_path = output_path or str(Path(tempfile.gettempdir()) / "screenshot.png")
-                    await page.screenshot(path=output_path, full_page=True)
-                    await browser.close()
-                    return ToolResult.success(
-                        output=f"Screenshot saved to {output_path}.",
-                        data={"path": output_path},
-                    )
-
-                if action == "click":
-                    if not selector:
-                        return ToolResult.from_error("selector is required for action=click")
-                    if url:
-                        await page.goto(url, timeout=30000)
-                    await page.click(selector, timeout=10000)
-                    await browser.close()
-                    return ToolResult.success(
-                        output=f"Clicked element: {selector}",
-                        data={"selector": selector},
-                    )
-
-                if action == "type":
-                    if not selector:
-                        return ToolResult.from_error("selector is required for action=type")
-                    if url:
-                        await page.goto(url, timeout=30000)
-                    await page.fill(selector, text)
-                    await browser.close()
-                    return ToolResult.success(
-                        output=f"Typed into {selector}.",
-                        data={"selector": selector, "text": text},
-                    )
-
-                if action == "evaluate":
-                    if not script:
-                        return ToolResult.from_error("script is required for action=evaluate")
-                    if url:
-                        await page.goto(url, timeout=30000)
-                    result = await page.evaluate(script)
-                    await browser.close()
-                    return ToolResult.success(
-                        output=str(result),
-                        data={"result": result},
-                    )
-
-                await browser.close()
-                return ToolResult.from_error(f"Unknown action: {action}")
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.from_error(f"Browser error: {exc}")
+        return text.strip(), note
 
 
 class GitHubIssueTool(BaseTool):
@@ -1534,83 +1136,6 @@ class GitHubPRTool(BaseTool):
             return ToolResult.from_error(f"Error running gh: {exc}")
 
 
-_ASKCC_DEFAULT_TIMEOUT = 10800  # 3 hours
-
-
-class AskccRunTool(BaseTool):
-    """Run askcc CLI actions on GitHub issue URLs."""
-
-    name = "askcc_run"
-    description = (
-        "Invoke askcc CLI actions (prepare, develop, review, diagnose, explore, plan) "
-        "on a GitHub issue URL. Requires the askcc CLI to be installed."
-    )
-    require_approval = True
-    parameters = [
-        ToolParameter(
-            name="action",
-            type="string",
-            description="Action to run: 'prepare', 'develop', 'review', 'diagnose', 'explore', 'plan'.",
-            required=True,
-            enum=["prepare", "develop", "review", "diagnose", "explore", "plan"],
-        ),
-        ToolParameter(
-            name="issue_url",
-            type="string",
-            description="Full URL of the GitHub issue (e.g. https://github.com/owner/repo/issues/1).",
-            required=True,
-        ),
-        ToolParameter(
-            name="config",
-            type="object",
-            description="Optional configuration. Supports 'timeout' (seconds, default 10800).",
-            required=False,
-            default=None,
-        ),
-    ]
-
-    async def execute(
-        self,
-        action: str,
-        issue_url: str,
-        config: dict | None = None,
-    ) -> ToolResult:
-        """Run askcc {action} {issue_url} via subprocess."""
-        timeout = _ASKCC_DEFAULT_TIMEOUT
-        if config and "timeout" in config:
-            timeout = int(config["timeout"])
-
-        cmd = ["askcc", action, issue_url]
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            except TimeoutError:
-                proc.terminate()
-                await proc.wait()
-                return ToolResult.from_error(f"askcc {action} timed out after {timeout}s")
-            out = stdout.decode(errors="replace")
-            err = stderr.decode(errors="replace")
-            if proc.returncode == 0:
-                return ToolResult.success(
-                    output=out or f"askcc {action} completed successfully.",
-                    data={"action": action, "issue_url": issue_url, "return_code": proc.returncode},
-                )
-            return ToolResult.from_error(
-                f"askcc exited with code {proc.returncode}: {err}",
-                output=out,
-            )
-        except FileNotFoundError:
-            return ToolResult.from_error("'askcc' CLI not found. Install the askcc CLI to use this tool.")
-        except OSError as exc:
-            return ToolResult.from_error(f"Error running askcc: {exc}")
-
-
 def register_coding_tools(registry: Any) -> None:
     """Register all coding tools with the given registry.
 
@@ -1627,17 +1152,8 @@ def register_coding_tools(registry: Any) -> None:
         ExecTool(),
         ProcessTool(),
         WebFetchTool(),
-        RealWebSearchTool(),
-        SessionsSpawnTool(),
-        SessionsSendTool(),
-        ImageTool(),
-        BrowserAutomationTool(),
         GitHubIssueTool(),
         GitHubPRTool(),
-        AskccRunTool(),
     ]
     for tool in tools:
-        try:
-            registry.register(tool)
-        except ValueError:
-            logger.debug("Tool %s already registered", tool.name)
+        registry.register(tool)

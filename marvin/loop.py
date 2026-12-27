@@ -3,12 +3,15 @@
 
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
-from marvin.llm.base import BaseLLMClient, LLMMessage, LLMResponse, StopReason, ToolCall
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
+from marvin.llm.base import BaseLLMClient, LLMMessage, LLMResponse, StopReason, ToolCall, ToolChoice
+from marvin.llm.retry import ErrorClass, ProviderError, RetryPolicy, generate_with_retry
 from marvin.tools import ToolRegistry
+from marvin.tools.truncate import cap_head
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +25,12 @@ CONTINUE_PROMPT = (
 REISSUE_TOOL_CALL = (
     "Not run: the response hit the output token limit before this tool call was complete. "
     "Re-issue the tool call with complete arguments."
+)
+# Sent as the user turn of the step-limit hand-off call.
+STEP_LIMIT_PROMPT = (
+    "You have reached the step limit for this task and cannot call any more tools. "
+    "Reply with a hand-off summary: the work you completed, the work that remains, "
+    "and the state of the workspace (branches, uncommitted changes, open PRs)."
 )
 
 # Runs before each tool call. A returned string rejects the call: the tool does not run,
@@ -39,7 +48,7 @@ class RunOutcome(StrEnum):
 class FailureReason(StrEnum):
     """Why a run failed."""
 
-    LLM_ERROR = "llm_error"  # the provider client returned an error response
+    LLM_ERROR = "llm_error"  # an LLM call failed; LoopResult.error_class says how
     STEP_LIMIT = "step_limit"  # max_iterations reached before a final answer
     OUTPUT_LIMIT = "output_limit"  # more than MAX_CONTINUATIONS max_tokens stops in a row
 
@@ -48,18 +57,22 @@ class FailureReason(StrEnum):
 class LoopResult:
     """The end of a run.
 
-    `response` is the last turn as the client returned it. `text` is the run's output: the
-    text of the truncated turns since the last tool round, then the last turn's content.
-    An error response adds nothing to `text`; its message is `detail`. `history` is the
-    conversation up to, not including, the last turn.
+    `response` is the last turn as the client returned it, less any tool calls in the step-limit
+    hand-off turn, which are not run; None when the LLM call failed. `text` is the run's output:
+    the text of the truncated turns since the last tool round, then the last turn's content; at
+    the step limit, the hand-off turn's content alone. `history` is the conversation up to, not
+    including, the last turn. After a failed LLM call, `detail` is the error, `error_class` its
+    class and `attempts` the number of times the call was made.
     """
 
-    response: LLMResponse
+    response: LLMResponse | None
     text: str
     history: list[LLMMessage]
     outcome: RunOutcome
     reason: FailureReason | None = None
     detail: str = ""
+    error_class: ErrorClass | None = None
+    attempts: int | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -76,8 +89,9 @@ async def run_tool_loop(
     system_prompt: str | None = None,
     temperature: float = 0.7,
     max_tokens: int = 4096,
-    max_iterations: int = 10,
+    max_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS,
     before_tool_call: BeforeToolCall | None = None,
+    retry_policy: RetryPolicy | None = None,
 ) -> LoopResult:
     """Generate a response with automatic tool execution.
 
@@ -86,27 +100,32 @@ async def run_tool_loop(
        calls it does not reject, in order, through `registry`.
     3. Append the tool results and repeat until a response has no tool calls.
 
-    An error response fails the run (`llm_error`). A response cut off at `max_tokens` gets
-    another turn: the model is asked to reissue its tool calls, which are skipped, or to
-    continue its text. More than `MAX_CONTINUATIONS` such responses in a row fail the run
-    (`output_limit`). Every call counts toward `max_iterations`. After that many, one final
-    call is made without tools, and the run fails (`step_limit`).
+    A failed call is retried when its error is transient; any other error, or running out of
+    retries, fails the run (`llm_error`). A response cut off at `max_tokens` gets another
+    turn: the model is asked to reissue its tool calls, which are skipped, or to continue its
+    text. More than `MAX_CONTINUATIONS` such responses in a row fail the run (`output_limit`).
+    Every turn counts toward `max_iterations`; a retry does not. After that many, the loop
+    appends `STEP_LIMIT_PROMPT` and makes one hand-off call with the same tools and
+    `ToolChoice.NONE`; a tool call in its reply is dropped, not run. The run fails
+    (`step_limit`), and the hand-off is its output.
 
     Args:
-        client: Provider client; called once per turn through `generate`.
+        client: Provider client; called through `generate`, once per turn unless the call is retried.
         messages: Conversation messages. The list is copied, never mutated.
         tools: Tool definitions in the provider's format; None for a run without tools.
         registry: Registry that executes the tool calls.
         system_prompt: Optional system prompt.
         temperature: Sampling temperature.
         max_tokens: Maximum tokens to generate.
-        max_iterations: Maximum calls before the final call without tools.
+        max_iterations: Maximum turns before the hand-off call.
         before_tool_call: Optional hook run before each tool call. A returned string rejects the
             call. If the hook raises, the call is not executed either.
+        retry_policy: How transient errors are retried; `RetryPolicy.from_settings()` by default.
 
     Returns:
         The run's outcome and output. The last response is not appended to the history.
     """
+    policy = retry_policy or RetryPolicy.from_settings()
     conversation = list(messages)
     parts: list[str] = []  # the text of the truncated turns since the last tool round
     truncations = 0
@@ -117,15 +136,18 @@ async def run_tool_loop(
         logger.debug("Tool iteration %d/%d", iteration, max_iterations)
 
         # Generate response
-        response = await client.generate(
-            conversation,
-            system_prompt=system_prompt,
-            tools=tools,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        if response.stop_reason == StopReason.ERROR:
-            return _llm_error(response, parts, conversation)
+        try:
+            response = await generate_with_retry(
+                client,
+                conversation,
+                policy=policy,
+                system_prompt=system_prompt,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except ProviderError as exc:
+            return _llm_error(exc, parts, conversation)
 
         if response.stop_reason == StopReason.MAX_TOKENS:
             truncations += 1
@@ -157,15 +179,15 @@ async def run_tool_loop(
                 if reason is None:
                     logger.info("Executing tool: %s", tool_call.name)
                     result = await registry.execute(tool_call.name, tool_call.arguments)
-                    tool_output = result.to_model_content()
+                    tool_output = result.to_model_content()  # capped to the tool output limits
                     is_error = result.is_error
                 else:
                     logger.warning("Rejected tool call %s: %s", tool_call.name, reason)
-                    tool_output = f"Error: {reason}"
+                    tool_output = cap_head(f"Error: {reason}", name="error")
                     is_error = True
             except Exception as e:
                 logger.exception("Tool execution failed: %s", tool_call.name)
-                tool_output = f"Error executing tool: {e}"
+                tool_output = cap_head(f"Error executing tool: {e}", name="error")
                 is_error = True
 
             # Add tool result to conversation
@@ -178,23 +200,50 @@ async def run_tool_loop(
                 )
             )
 
-    # Max iterations reached
-    logger.warning("Max tool iterations reached")
-    final_response = await client.generate(
-        conversation,
-        system_prompt=system_prompt,
-        temperature=temperature,
-        max_tokens=max_tokens,
+    # Step limit reached: one more call, for a hand-off summary. It keeps the tool definitions,
+    # which a history with tool calls needs, but no tool may be called.
+    logger.warning("Step limit reached after %d turns; asking for a hand-off summary", max_iterations)
+    conversation.append(LLMMessage.user(STEP_LIMIT_PROMPT))
+    try:
+        final_response = await generate_with_retry(
+            client,
+            conversation,
+            policy=policy,
+            system_prompt=system_prompt,
+            tools=tools,
+            tool_choice=ToolChoice.NONE,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+    except ProviderError as exc:
+        return _llm_error(exc, parts, conversation)
+    return _step_limit(final_response, conversation)
+
+
+def _llm_error(error: ProviderError, parts: list[str], history: list[LLMMessage]) -> LoopResult:
+    """Fail the run on the error that ended an LLM call."""
+    logger.error("LLM call failed: %s", error, exc_info=error)
+    return LoopResult(
+        None,
+        "".join(parts),
+        history,
+        RunOutcome.FAILED,
+        FailureReason.LLM_ERROR,
+        detail=str(error),
+        error_class=error.error_class,
+        attempts=error.attempts,
     )
-    if final_response.stop_reason == StopReason.ERROR:
-        return _llm_error(final_response, parts, conversation)
-    text = "".join(parts) + final_response.content
-    return LoopResult(final_response, text, conversation, RunOutcome.FAILED, FailureReason.STEP_LIMIT)
 
 
-def _llm_error(response: LLMResponse, parts: list[str], history: list[LLMMessage]) -> LoopResult:
-    """Fail the run on an error response, with its message as the failure's detail."""
-    return LoopResult(response, "".join(parts), history, RunOutcome.FAILED, FailureReason.LLM_ERROR, response.content)
+def _step_limit(response: LLMResponse, history: list[LLMMessage]) -> LoopResult:
+    """Fail the run at the step limit, with the hand-off turn as its output; its tool calls are not run.
+
+    The hand-off answers STEP_LIMIT_PROMPT, so the text of truncated turns before it is not output.
+    """
+    if response.has_tool_calls:  # a provider with no tool choice none (Ollama), or one that ignores it
+        logger.warning("Not running %d tool call(s) from the step-limit hand-off turn", len(response.tool_calls))
+        response = replace(response, tool_calls=[])
+    return LoopResult(response, response.content, history, RunOutcome.FAILED, FailureReason.STEP_LIMIT)
 
 
 def _continuation(response: LLMResponse) -> list[LLMMessage]:

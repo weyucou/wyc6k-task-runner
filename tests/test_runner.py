@@ -2,15 +2,19 @@
 """Tests for AgentRunner with mock LLM client."""
 
 import asyncio
+import datetime as dt
 import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from marvin.context import CustomerContextBundle
-from marvin.llm.base import LLMMessage, LLMResponse, MessageRole, StopReason, ToolCall
-from marvin.loop import CONTINUE_PROMPT, FailureReason, RunOutcome
+from marvin import runner
+from marvin.context import CustomerContextBundle, MemoryEntry
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
+from marvin.llm.base import LLMMessage, LLMResponse, MessageRole, StopReason, ToolCall, ToolChoice
+from marvin.llm.retry import ErrorClass
+from marvin.loop import CONTINUE_PROMPT, STEP_LIMIT_PROMPT, FailureReason, RunOutcome
 from marvin.models import AgentConfig, LLMProvider, ToolProfile
 from marvin.runner import AgentRunner, _build_context_prefix
 from marvin.tools import ToolRegistry
@@ -20,8 +24,9 @@ from tests.fake_llm import (
     FakeLLMClient,
     FakeRequest,
     RecordingTool,
-    fake_error,
     fake_max_tokens,
+    fake_provider_error,
+    fake_retry_policy,
     fake_text,
     fake_tool_call,
     fake_tool_calls,
@@ -31,7 +36,6 @@ from tests.fake_llm import (
 # and `get_datetime`.
 CODING_TOOLS = {
     "apply_patch",
-    "askcc_run",
     "browser_fetch",
     "edit",
     "exec",
@@ -39,14 +43,11 @@ CODING_TOOLS = {
     "github_pr",
     "glob",
     "grep",
-    "image",
     "memory_retrieve",
     "memory_search",
     "memory_store",
     "process",
     "read",
-    "sessions_send",
-    "sessions_spawn",
     "web_fetch",
     "web_search",
     "write",
@@ -144,22 +145,31 @@ class TestAgentRunnerChat:
         # The last turn is appended to the history.
         assert result.history == [LLMMessage.user("Hi"), LLMMessage.assistant("Hello from agent!")]
 
-    def test_chat_leaves_an_error_response_out_of_the_history(self) -> None:
+    def test_failed_llm_call_adds_no_turn_to_the_history(self) -> None:
         agent = _make_agent()
         runner = AgentRunner(agent=agent, register_builtins=False)
-        client = FakeLLMClient([fake_error("invalid x-api-key")])
+        client = FakeLLMClient([fake_provider_error(ErrorClass.FATAL)])
         runner._client = client
 
         result = asyncio.run(runner.chat("Hi", enable_tools=False))
 
         # A run without tools goes through the tool loop too.
-        assert (result.outcome, result.reason, result.detail) == (
+        assert (result.outcome, result.reason, result.error_class) == (
             RunOutcome.FAILED,
             FailureReason.LLM_ERROR,
-            "Error: invalid x-api-key",
+            ErrorClass.FATAL,
         )
         assert client.requests[0].tools is None
         assert result.history == [LLMMessage.user("Hi")]
+
+    def test_chat_retries_with_the_given_policy(self) -> None:
+        policy, delays = fake_retry_policy()
+        runner = AgentRunner(agent=_make_agent(), register_builtins=False, retry_policy=policy)
+        runner._client = FakeLLMClient([fake_provider_error(ErrorClass.TRANSIENT), fake_text("Hello!")])
+
+        result = asyncio.run(runner.chat("Hi", enable_tools=False))
+
+        assert (result.outcome, result.text, delays) == (RunOutcome.SUCCEEDED, "Hello!", [2])
 
     def test_chat_appends_user_message(self) -> None:
         agent = _make_agent()
@@ -214,19 +224,68 @@ class TestAgentRunnerToolLoop:
 
         result = asyncio.run(runner.run([LLMMessage.user("What is 2 + 2?")], enable_tools=True, max_tool_iterations=1))
 
-        # max_tool_iterations=1 makes the second call the capped final call, which has no tools.
+        # max_tool_iterations=1 makes the second call the step-limit hand-off: same tools, none may be called.
         assert (result.outcome, result.reason, result.text) == (
             RunOutcome.FAILED,
             FailureReason.STEP_LIMIT,
             "2 + 2 = 4",
         )
-        assert [m.role for m in result.history] == [MessageRole.USER, MessageRole.ASSISTANT, MessageRole.TOOL]
-        assert result.history[-1].content == "4"  # CalculatorTool ran through runner.registry
-        tools = runner.registry.to_anthropic_tools()
-        assert [(r.system_prompt, r.tools, r.temperature, r.max_tokens) for r in client.requests] == [
-            ("You are helpful.", tools, 0.2, 512),
-            ("You are helpful.", None, 0.2, 512),
+        assert [m.role for m in result.history] == [
+            MessageRole.USER,
+            MessageRole.ASSISTANT,
+            MessageRole.TOOL,
+            MessageRole.USER,
         ]
+        assert result.history[2].content == "4"  # CalculatorTool ran through runner.registry
+        assert result.history[3] == LLMMessage.user(STEP_LIMIT_PROMPT)
+        tools = runner.registry.to_anthropic_tools()
+        assert [(r.system_prompt, r.tools, r.tool_choice, r.temperature, r.max_tokens) for r in client.requests] == [
+            ("You are helpful.", tools, ToolChoice.AUTO, 0.2, 512),
+            ("You are helpful.", tools, ToolChoice.NONE, 0.2, 512),
+        ]
+
+
+class TestAgentRunnerStepLimit:
+    def test_chat_passes_max_tool_iterations_to_the_loop(self) -> None:
+        runner = _runner_with(RecordingTool("recording"), agent=_make_agent())
+        client = FakeLLMClient([fake_tool_calls(fake_tool_call("recording", {})), fake_text("Hand-off.")])
+        runner._client = client
+
+        result = asyncio.run(runner.chat("Go.", max_tool_iterations=1))
+
+        assert (result.outcome, result.reason, result.text) == (
+            RunOutcome.FAILED,
+            FailureReason.STEP_LIMIT,
+            "Hand-off.",
+        )
+        assert [request.tool_choice for request in client.requests] == [ToolChoice.AUTO, ToolChoice.NONE]
+        assert result.history[-2:] == [LLMMessage.user(STEP_LIMIT_PROMPT), LLMMessage.assistant("Hand-off.")]
+
+    def test_chat_defaults_to_default_max_tool_iterations(self) -> None:
+        runner = _runner_with(RecordingTool("recording"), agent=_make_agent())
+        tool_turns = [fake_tool_calls(fake_tool_call("recording", {})) for _ in range(DEFAULT_MAX_TOOL_ITERATIONS)]
+        client = FakeLLMClient([*tool_turns, fake_text("Hand-off.")])
+        runner._client = client
+
+        result = asyncio.run(runner.chat("Go."))
+
+        assert result.reason == FailureReason.STEP_LIMIT
+        assert len(client.requests) == DEFAULT_MAX_TOOL_ITERATIONS + 1
+
+    def test_history_does_not_end_with_an_unanswered_tool_call(self) -> None:
+        recording = RecordingTool("recording")
+        runner = _runner_with(recording, agent=_make_agent())
+        runner._client = FakeLLMClient(
+            [
+                fake_tool_calls(fake_tool_call("recording", {"step": 1})),
+                fake_tool_calls(fake_tool_call("recording", {"step": 2}), content="Hand-off."),
+            ]
+        )
+
+        result = asyncio.run(runner.chat("Go.", max_tool_iterations=1))
+
+        assert recording.calls == [{"step": 1}]  # the hand-off turn's call is not run
+        assert result.history[-1] == LLMMessage.assistant("Hand-off.")
 
 
 def _run_turns(
@@ -416,6 +475,50 @@ class TestBuildContextPrefix:
         bundle = _make_bundle(claude_md="", sops={}, project_goals="")
         prefix = _build_context_prefix(bundle)
         assert prefix == ""
+
+
+def _memory(day: int, content: str) -> MemoryEntry:
+    date = dt.date(2026, 11, day)
+    return MemoryEntry(date=date, filename=f"{date.isoformat()}.md", content=content)
+
+
+class TestBuildContextPrefixMemory:
+    def test_includes_the_memory_index_after_the_project_goals(self) -> None:
+        prefix = _build_context_prefix(_make_bundle(memory_index="- 2026-11: shipped v1"))
+        assert "# Memory Index\n\n- 2026-11: shipped v1" in prefix
+        assert prefix.index("# Project Goals") < prefix.index("# Memory Index")
+
+    def test_includes_recent_entries_newest_first(self) -> None:
+        bundle = _make_bundle(daily_memories=[_memory(11, "older"), _memory(13, "newest"), _memory(12, "middle")])
+        prefix = _build_context_prefix(bundle)
+        assert prefix.endswith(
+            "# Recent Memory\n\n## 2026-11-13.md\n\nnewest\n\n## 2026-11-12.md\n\nmiddle\n\n## 2026-11-11.md\n\nolder"
+        )
+
+    def test_entries_stop_at_the_first_that_exceeds_the_budget(self, monkeypatch) -> None:
+        monkeypatch.setattr(runner, "MEMORY_CONTEXT_MAX_CHARS", 10)
+        bundle = _make_bundle(
+            memory_index="12345", daily_memories=[_memory(13, "abcd"), _memory(12, "efgh"), _memory(11, "i")]
+        )
+        prefix = _build_context_prefix(bundle)
+        assert "## 2026-11-13.md\n\nabcd" in prefix  # 5 + 4 characters fit in 10
+        assert "## 2026-11-12.md" not in prefix  # 4 more do not
+        assert "## 2026-11-11.md" not in prefix  # an older entry never fills the gap
+
+    def test_an_oversized_newest_entry_keeps_its_tail(self, monkeypatch) -> None:
+        monkeypatch.setattr(runner, "MEMORY_CONTEXT_MAX_CHARS", 10)
+        bundle = _make_bundle(memory_index="12345", daily_memories=[_memory(13, "abcdefghij"), _memory(12, "x")])
+        prefix = _build_context_prefix(bundle)
+        # Runs append to the day's file, so the tail is the newest text; 5 characters of budget remain.
+        assert prefix.endswith("# Recent Memory\n\n## 2026-11-13.md (truncated)\n\nfghij")
+        assert "## 2026-11-12.md" not in prefix
+
+    def test_memory_index_is_truncated_to_the_budget(self, monkeypatch) -> None:
+        monkeypatch.setattr(runner, "MEMORY_CONTEXT_MAX_CHARS", 4)
+        bundle = _make_bundle(memory_index="123456", daily_memories=[_memory(13, "a")])
+        prefix = _build_context_prefix(bundle)
+        assert prefix.endswith("# Memory Index\n\n1234")
+        assert "# Recent Memory" not in prefix
 
 
 class TestAgentRunnerContextBundle:

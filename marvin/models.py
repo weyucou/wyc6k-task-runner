@@ -5,6 +5,8 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS, MAX_TOOL_ITERATIONS_LIMIT
+
 
 class LLMProvider(StrEnum):
     ANTHROPIC = "anthropic"
@@ -89,15 +91,11 @@ class AgentConfig(BaseModel):
                 "web_fetch",
                 "web_search",
                 "browser_fetch",
-                "sessions_spawn",
-                "sessions_send",
-                "image",
                 "memory_store",
                 "memory_retrieve",
                 "memory_search",
                 "github_issue",
                 "github_pr",
-                "askcc_run",
             }
             return [t for t in available_tools if t in coding_tools]
         if self.tool_profile == ToolProfile.MESSAGING:
@@ -155,7 +153,8 @@ class TaskEnvelope(BaseModel):
     # Estimated runtime, used by the control plane (wyc6k-task-manager) to pick a
     # compute backend. The runtime itself ignores it.
     duration_hint_seconds: int = 3600
-    max_tool_iterations: int = 10
+    # The run's step limit.
+    max_tool_iterations: int = Field(default=DEFAULT_MAX_TOOL_ITERATIONS, ge=1, le=MAX_TOOL_ITERATIONS_LIMIT)
     github_token_secret_id: str | None = None
     anthropic_api_key_secret_id: str | None = None
     user_message: str = ""  # optional extra instruction, appended to task_prompt()

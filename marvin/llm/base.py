@@ -99,7 +99,13 @@ class StopReason(StrEnum):
     MAX_TOKENS = "max_tokens"
     TOOL_USE = "tool_use"
     STOP_SEQUENCE = "stop_sequence"
-    ERROR = "error"
+
+
+class ToolChoice(StrEnum):
+    """Whether the model may call the tools sent with a request."""
+
+    AUTO = "auto"  # the model decides
+    NONE = "none"  # the model must reply in text
 
 
 @dataclass
@@ -136,7 +142,7 @@ class BaseLLMClient(ABC):
 
     A client makes one `generate` call per request: it converts the messages and tools
     to the provider's format and parses the reply into an `LLMResponse`. The tool-call
-    loop is `marvin.loop.run_tool_loop`.
+    loop is `marvin.loop.run_tool_loop`; retries are `marvin.llm.retry.generate_with_retry`.
     """
 
     def __init__(
@@ -166,6 +172,7 @@ class BaseLLMClient(ABC):
         *,
         system_prompt: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice = ToolChoice.AUTO,
         temperature: float = 0.7,
         max_tokens: int = 4096,
         stop_sequences: list[str] | None = None,
@@ -176,12 +183,17 @@ class BaseLLMClient(ABC):
             messages: Conversation messages.
             system_prompt: Optional system prompt.
             tools: Optional list of tool definitions.
+            tool_choice: Whether the model may call `tools`; ignored without them. For `NONE`, a
+                client whose provider cannot forbid calls (Ollama) sends no tools.
             temperature: Sampling temperature.
             max_tokens: Maximum tokens to generate.
             stop_sequences: Optional stop sequences.
 
         Returns:
             LLMResponse with the generated content.
+
+        Raises:
+            ProviderError: The API call failed.
         """
 
     def get_provider_name(self) -> str:

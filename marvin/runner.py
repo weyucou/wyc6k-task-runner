@@ -5,11 +5,14 @@ import logging
 from typing import Any
 
 from marvin.context import CustomerContextBundle
-from marvin.llm import LLMMessage, StopReason
+from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
+from marvin.llm import LLMMessage
 from marvin.llm.factory import create_client_from_agent_config
+from marvin.llm.retry import RetryPolicy
 from marvin.loop import BeforeToolCall, LoopResult, run_tool_loop
 from marvin.models import AgentConfig, ToolProfile
 from marvin.rate_limiter import rate_limiter_registry
+from marvin.settings import MEMORY_CONTEXT_MAX_CHARS
 from marvin.tools import ToolRegistry
 from marvin.tools.builtin import register_builtin_tools
 from marvin.tools.policy import ToolPolicy
@@ -17,10 +20,37 @@ from marvin.tools.policy import ToolPolicy
 logger = logging.getLogger(__name__)
 
 
+def _build_memory_sections(bundle: CustomerContextBundle) -> list[str]:
+    """Format MEMORY.md and the recent memory entries within MEMORY_CONTEXT_MAX_CHARS characters of memory text.
+
+    MEMORY.md comes first, truncated to the budget. Entries follow newest first; the first entry
+    that does not fit in the rest of the budget ends the list. When that is the newest entry, its
+    tail is kept instead (runs append to the day's file, so the tail is the newest text).
+    """
+    budget = MEMORY_CONTEXT_MAX_CHARS
+    sections = []
+    memory_index = bundle.memory_index[:budget]
+    if memory_index:
+        budget -= len(memory_index)
+        sections.append(f"# Memory Index\n\n{memory_index}")
+    entries = []
+    for entry in sorted(bundle.daily_memories, key=lambda item: (item.date, item.filename), reverse=True):
+        if len(entry.content) > budget:
+            if not entries and budget > 0:
+                entries.append(f"## {entry.filename} (truncated)\n\n{entry.content[-budget:]}")
+            break
+        budget -= len(entry.content)
+        entries.append(f"## {entry.filename}\n\n{entry.content}")
+    if entries:
+        sections.append("# Recent Memory\n\n" + "\n\n".join(entries))
+    return sections
+
+
 def _build_context_prefix(bundle: CustomerContextBundle) -> str:
     """Build a markdown context block from the fields of a CustomerContextBundle.
 
-    Includes claude_md, sops (each file as a subsection), and project_goals.
+    Includes claude_md, sops (each file as a subsection), project_goals, and the
+    memory index and recent memory entries (bounded by MEMORY_CONTEXT_MAX_CHARS).
     """
     parts = []
     if bundle.claude_md:
@@ -30,6 +60,7 @@ def _build_context_prefix(bundle: CustomerContextBundle) -> str:
         parts.append(f"# Standard Operating Procedures\n\n{sops_sections}")
     if bundle.project_goals:
         parts.append(f"# Project Goals\n\n{bundle.project_goals}")
+    parts.extend(_build_memory_sections(bundle))
     return "\n\n".join(parts)
 
 
@@ -53,6 +84,7 @@ class AgentRunner:
         session_id: str | None = None,
         context_bundle: CustomerContextBundle | None = None,
         before_tool_call: BeforeToolCall | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         """Initialize the agent runner.
 
@@ -62,16 +94,18 @@ class AgentRunner:
             register_builtins: Whether to register built-in tools.
             session_id: Optional session ID for memory search context.
             context_bundle: Optional customer context bundle; when set, its
-                claude_md, sops, and project_goals are prepended to every
-                system prompt passed to run().
+                claude_md, sops, project_goals and memory are prepended to
+                every system prompt passed to run().
             before_tool_call: Optional hook run before each allowed tool call;
                 a returned string rejects the call (see `ToolPolicy`).
+            retry_policy: Optional policy for retrying failed LLM calls (see `run_tool_loop`).
         """
         self.agent = agent
         self.registry = registry or ToolRegistry()
         self._client = None
         self.context_bundle = context_bundle
         self.before_tool_call = before_tool_call
+        self.retry_policy = retry_policy
 
         if register_builtins:
             register_builtin_tools(self.registry, session_id=session_id)
@@ -145,7 +179,7 @@ class AgentRunner:
         system_prompt: str | None = None,
         enable_tools: bool = True,
         tool_names: list[str] | None = None,
-        max_tool_iterations: int = 10,
+        max_tool_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS,
     ) -> LoopResult:
         """Run a conversation with the agent.
 
@@ -157,7 +191,7 @@ class AgentRunner:
             system_prompt: Optional system prompt override.
             enable_tools: Whether to enable tool calling.
             tool_names: Optional tool names that narrow the agent's allowed tools.
-            max_tool_iterations: Maximum tool calling iterations.
+            max_tool_iterations: The step limit: LLM calls before the hand-off call (`run_tool_loop`).
 
         Returns:
             The run's outcome, output and message history.
@@ -194,6 +228,7 @@ class AgentRunner:
             max_tokens=max_tokens,
             max_iterations=max_tool_iterations,
             before_tool_call=policy,
+            retry_policy=self.retry_policy,
         )
 
     async def chat(
@@ -203,6 +238,7 @@ class AgentRunner:
         conversation_history: list[LLMMessage] | None = None,
         system_prompt: str | None = None,
         enable_tools: bool = True,
+        max_tool_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS,
     ) -> LoopResult:
         """Simple chat interface.
 
@@ -211,9 +247,10 @@ class AgentRunner:
             conversation_history: Optional existing conversation.
             system_prompt: Optional system prompt.
             enable_tools: Whether to enable tools.
+            max_tool_iterations: The step limit: LLM calls before the hand-off call (`run_tool_loop`).
 
         Returns:
-            The run's outcome and output. Its history ends with the last turn, unless that turn is an error response.
+            The run's outcome and output. Its history ends with the last turn, unless the LLM call for it failed.
         """
         messages = list(conversation_history or [])
         messages.append(LLMMessage.user(user_message))
@@ -222,10 +259,11 @@ class AgentRunner:
             messages,
             system_prompt=system_prompt,
             enable_tools=enable_tools,
+            max_tool_iterations=max_tool_iterations,
         )
 
         response = result.response
-        if response.stop_reason != StopReason.ERROR:
+        if response is not None:
             result.history.append(LLMMessage.assistant(response.content, response.tool_calls or None))
 
         return result

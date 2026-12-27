@@ -21,6 +21,7 @@ from marvin.loop import RunOutcome
 from marvin.models import TaskEnvelope
 from marvin.runner import AgentRunner
 from marvin.tools.coding import stop_background_processes
+from marvin.tools.truncate import cleanup_spill_dir
 
 logger = logging.getLogger(__name__)
 
@@ -64,19 +65,22 @@ async def process_envelope(envelope: TaskEnvelope, api_key: str | None) -> dict[
         else:
             messages.append(LLMMessage.user(content))
 
+    # The system prompt is the context bundle followed by agent.system_prompt, as in entrypoint.py.
     runner = AgentRunner(
         agent=envelope.agent_config(api_key),
         session_id=envelope.session_id,
+        context_bundle=context,
     )
     try:
         result = await runner.chat(
             envelope.task_prompt(),
             conversation_history=messages,
-            system_prompt=context.claude_md or None,  # the customer's CLAUDE.md from S3
             enable_tools=envelope.enable_tools,
+            max_tool_iterations=envelope.max_tool_iterations,
         )
     finally:
         stop_background_processes()  # the worker is long-lived: sessions must not outlive their task
+        cleanup_spill_dir()  # nor spill files; after the sessions, whose reader threads write into it
 
     return {
         "task_id": envelope.task_id,

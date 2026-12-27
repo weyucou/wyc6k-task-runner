@@ -36,6 +36,9 @@ jobs:
         # --no-fix: `[tool.ruff] fix = true` would otherwise rewrite fixable findings and pass.
         run: uv run poe check --no-fix
 
+      - name: Type check (pyright)
+        run: uv run poe typecheck
+
   test:
     runs-on: ubuntu-latest
     steps:

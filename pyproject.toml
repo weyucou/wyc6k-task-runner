@@ -23,7 +23,8 @@ dependencies = [
     "google-genai>=3.2.0",
     "ollama>=0.6.3",
     "openai>=3.49.0",  # For vLLM OpenAI-compatible API
-    "httpx>=0.27.0",  # Direct import in marvin/tools/builtin.py (anthropic, openai, google-genai now use httpx2)
+    "httpx>=0.27.0",  # Direct import in marvin/tools/builtin.py and marvin/llm/ollama_client.py
+    "httpx2>=2.16.0",  # Direct import in marvin/llm/gemini_client.py (anthropic, openai, google-genai use it)
     "boto3>=1.44.1",  # AWS S3 access for SOP sync
     "structlog>=26.1.0",  # Structured JSON logging
 ]
@@ -50,6 +51,7 @@ fargate = [
     "ollama>=0.6.3",
     "openai>=3.49.0",
     "httpx>=0.27.0",
+    "httpx2>=2.16.0",
     "boto3>=1.44.1",
     "structlog>=26.1.0",
 ]
@@ -183,13 +185,13 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "marvin/tools/coding.py" = [
     # ASYNC109: `timeout` is a parameter of the LLM-facing tool schema; the registry passes it by name.
     "ASYNC109",
-    # ASYNC220: ProcessTool and SessionsSpawnTool keep their Popen handles in module-level registries for
-    # later tool calls; an asyncio subprocess is bound to the event loop that created it.
+    # ASYNC220: ProcessTool keeps its Popen handles in a module-level registry for later tool calls;
+    # an asyncio subprocess is bound to the event loop that created it.
     "ASYNC220",
     # TODO(#98): temporary. Blocking file I/O inside the async tools.
     "ASYNC230",
     "ASYNC240",
-    # TODO(#98): temporary. The BrowserAutomationTool, GitHubIssueTool and GitHubPRTool action dispatchers.
+    # TODO(#98): temporary. The GitHubIssueTool and GitHubPRTool action dispatchers.
     "C901",
     "PLR0912",
 ]
