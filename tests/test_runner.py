@@ -13,6 +13,7 @@ from marvin import runner
 from marvin.context import CustomerContextBundle, MemoryEntry
 from marvin.definitions import DEFAULT_MAX_TOOL_ITERATIONS
 from marvin.llm.base import LLMMessage, LLMResponse, MessageRole, StopReason, ToolCall, ToolChoice
+from marvin.llm.retry import ErrorClass
 from marvin.loop import CONTINUE_PROMPT, STEP_LIMIT_PROMPT, FailureReason, RunOutcome
 from marvin.models import AgentConfig, LLMProvider, ToolProfile
 from marvin.runner import AgentRunner, _build_context_prefix
@@ -23,8 +24,9 @@ from tests.fake_llm import (
     FakeLLMClient,
     FakeRequest,
     RecordingTool,
-    fake_error,
     fake_max_tokens,
+    fake_provider_error,
+    fake_retry_policy,
     fake_text,
     fake_tool_call,
     fake_tool_calls,
@@ -143,22 +145,31 @@ class TestAgentRunnerChat:
         # The last turn is appended to the history.
         assert result.history == [LLMMessage.user("Hi"), LLMMessage.assistant("Hello from agent!")]
 
-    def test_chat_leaves_an_error_response_out_of_the_history(self) -> None:
+    def test_failed_llm_call_adds_no_turn_to_the_history(self) -> None:
         agent = _make_agent()
         runner = AgentRunner(agent=agent, register_builtins=False)
-        client = FakeLLMClient([fake_error("invalid x-api-key")])
+        client = FakeLLMClient([fake_provider_error(ErrorClass.FATAL)])
         runner._client = client
 
         result = asyncio.run(runner.chat("Hi", enable_tools=False))
 
         # A run without tools goes through the tool loop too.
-        assert (result.outcome, result.reason, result.detail) == (
+        assert (result.outcome, result.reason, result.error_class) == (
             RunOutcome.FAILED,
             FailureReason.LLM_ERROR,
-            "Error: invalid x-api-key",
+            ErrorClass.FATAL,
         )
         assert client.requests[0].tools is None
         assert result.history == [LLMMessage.user("Hi")]
+
+    def test_chat_retries_with_the_given_policy(self) -> None:
+        policy, delays = fake_retry_policy()
+        runner = AgentRunner(agent=_make_agent(), register_builtins=False, retry_policy=policy)
+        runner._client = FakeLLMClient([fake_provider_error(ErrorClass.TRANSIENT), fake_text("Hello!")])
+
+        result = asyncio.run(runner.chat("Hi", enable_tools=False))
+
+        assert (result.outcome, result.text, delays) == (RunOutcome.SUCCEEDED, "Hello!", [2])
 
     def test_chat_appends_user_message(self) -> None:
         agent = _make_agent()

@@ -20,7 +20,7 @@ from marvin.llm.base import LLMMessage, ToolChoice
 from marvin.loop import FailureReason, LoopResult, RunOutcome
 from marvin.models import TaskEnvelope
 from marvin.workspace import Workspace
-from tests.fake_llm import FakeLLMClient, fake_error, fake_text, fake_tool_call, fake_tool_calls
+from tests.fake_llm import FakeLLMClient, fake_text, fake_tool_call, fake_tool_calls
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine, Iterator
@@ -160,9 +160,7 @@ class TestProcessEnvelope:
     def test_result_reports_the_run_outcome(self) -> None:
         envelope = TaskEnvelope.model_validate(_make_envelope_dict())
         task = LLMMessage.user("Do the task.")
-        failed = LoopResult(
-            fake_error("overloaded"), "", [task], RunOutcome.FAILED, FailureReason.LLM_ERROR, "Error: overloaded"
-        )
+        failed = LoopResult(None, "", [task], RunOutcome.FAILED, FailureReason.LLM_ERROR)
         with (
             patch("marvin.worker.ContextBundleService"),
             patch("marvin.worker.AgentRunner") as mock_runner_cls,

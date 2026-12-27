@@ -180,6 +180,19 @@ Ctrl-C stops this launcher **and interrupts the running agent**. The terminal se
 
 The docker backend always forwards `TASK_ENVELOPE_JSON` and `CUSTOMER_ID`, plus these when set: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, `AWS_DEFAULT_REGION`, `S3_ENDPOINT_URL`, `SECRETS_MANAGER_ENDPOINT_URL`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, `ENVIRONMENT` (`marvin/launchers/docker.py`).
 
+### LLM retry settings
+
+The agent worker reads these. It retries an LLM call only on a transient error (overload, rate limit, dropped connection); see [ARCHITECTURE.md](ARCHITECTURE.md#errors-and-retries).
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `LLM_MAX_RETRIES` | `4` | Retries per LLM call; `0` turns them off |
+| `LLM_RETRY_BASE_DELAY_SECONDS` | `2` | Delay before the first retry; doubles with each retry |
+| `LLM_RETRY_MAX_DELAY_SECONDS` | `10` | Cap on that delay |
+| `LLM_RETRY_AFTER_MAX_SECONDS` | `60` | Longest server-requested delay (`retry-after`) to wait for; a longer one fails the call |
+
+The docker launcher forwards them only when `DOCKER_ENV_PASSTHROUGH` names them.
+
 ## Requirements
 
 - Python 3.14
@@ -264,7 +277,7 @@ Not enforced:
 
 ### Step limit
 
-After the envelope's `max_tool_iterations` LLM calls (`1..200`, default 10) without a final answer, the loop (`marvin/loop.py`) makes one more call, for a hand-off summary:
+After the envelope's `max_tool_iterations` LLM calls (`1..200`, default 10; a [retry](#llm-retry-settings) does not count) without a final answer, the loop (`marvin/loop.py`) makes one more call, for a hand-off summary:
 
 - It appends `STEP_LIMIT_PROMPT`, which asks for the completed work, the remaining work and the state of the workspace (branches, uncommitted changes, open PRs).
 - It keeps the tool definitions and sets tool choice to none, so the model replies in text. Ollama has no tool choice, so it is sent no tools. A tool call in the reply is not run.
